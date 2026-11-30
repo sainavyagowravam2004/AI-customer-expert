@@ -11,11 +11,11 @@ class Settings(BaseSettings):
     storage_dir: str = "/app/storage"
 
 
-@lru_cache
     @property
     def procrastinate_dsn(self) -> str:
         return self.database_url.replace("postgresql+asyncpg://", "postgresql://")
 
+@lru_cache
 def get_settings() -> Settings:
     return Settings()
 
