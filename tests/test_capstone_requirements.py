@@ -34,16 +34,17 @@ async def test_multi_tenant_rls_isolation():
                 {"bid": str(b1)},
             )
 
+        has_sessions = (await db.execute(text("SELECT to_regclass('public.chat_sessions')"))).scalar()
         has_msgs = (await db.execute(text("SELECT to_regclass('public.chat_messages')"))).scalar()
-        if has_msgs:
-            cols = (await db.execute(text("SELECT column_name FROM information_schema.columns WHERE table_name = 'chat_messages'"))).scalars().all()
-            if "business_id" in cols and "content" in cols:
-                role_part = ", role" if "role" in cols else ""
-                role_val = ", 'user'" if "role" in cols else ""
-                await db.execute(
-                    text(f"INSERT INTO chat_messages (business_id, content{role_part}) VALUES (:bid, 'Alpha private chat'{role_val})"),
-                    {"bid": str(b1)},
-                )
+        if has_sessions and has_msgs:
+            sess_id = (await db.execute(
+                text("INSERT INTO chat_sessions (business_id) VALUES (:bid) RETURNING id"),
+                {"bid": str(b1)},
+            )).scalar_one()
+            await db.execute(
+                text("INSERT INTO chat_messages (business_id, session_id, role, content) VALUES (:bid, :sid, 'user', 'Alpha private chat')"),
+                {"bid": str(b1), "sid": str(sess_id)},
+            )
 
         await db.execute(text("SET LOCAL ROLE app_user"))
         await db.execute(text("SELECT set_config('app.current_business_id', :bid, true)"), {"bid": str(b2)})
@@ -57,11 +58,9 @@ async def test_multi_tenant_rls_isolation():
             chunks = (await db.execute(text("SELECT content FROM knowledge_chunks"))).scalars().all()
             assert "Alpha confidential KB chunk" not in chunks
 
-        if has_msgs:
-            cols = (await db.execute(text("SELECT column_name FROM information_schema.columns WHERE table_name = 'chat_messages'"))).scalars().all()
-            if "business_id" in cols and "content" in cols:
-                msgs = (await db.execute(text("SELECT content FROM chat_messages"))).scalars().all()
-                assert "Alpha private chat" not in msgs
+        if has_sessions and has_msgs:
+            msgs = (await db.execute(text("SELECT content FROM chat_messages"))).scalars().all()
+            assert "Alpha private chat" not in msgs
 
         await db.rollback()
 
