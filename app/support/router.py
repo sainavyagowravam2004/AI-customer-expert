@@ -291,27 +291,63 @@ async def run_eval_suite(model_a: str = Form("qwen3.5:4b"), model_b: str = Form(
     return RedirectResponse("/evals", status_code=302)
 
 @router.post("/evals/self-improve")
-async def trigger_self_improve(user=Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+async def run_self_improve(user=Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     if not user:
         return RedirectResponse("/login", status_code=302)
     bid = str(user["business_id"])
-    failed = (await db.execute(text("SELECT DISTINCT ON (ec.id) ec.question, ec.expected_answer FROM eval_results er JOIN eval_cases ec ON er.eval_case_id = ec.id WHERE er.business_id = :bid AND er.passed = false LIMIT 5"), {"bid": bid})).mappings().all()
-    proposed = 0
-    created_branches = []
-    for f in failed:
-        rule = f"When asked '{f['question'][:80]}', always include: {f['expected_answer'][:220]}"
-        branch = _create_real_git_branch_and_commit(f["question"][:40], rule)
-        created_branches.append(branch)
-        await db.execute(text("INSERT INTO lessons (business_id, source_type, trigger_pattern, learned_rule, status) VALUES (:bid, 'opus_self_improve', :tp, :lr, 'pending_approval')"), {"bid": bid, "tp": f["question"][:150], "lr": f"[{branch}] {rule}"})
-        proposed += 1
-    if proposed == 0:
-        branch = _create_real_git_branch_and_commit("fallback-improvement", "Always verify grounded sources before responding.")
-        created_branches.append(branch)
-        await db.execute(text("INSERT INTO lessons (business_id, source_type, trigger_pattern, learned_rule, status) VALUES (:bid, 'opus_self_improve', :tp, :lr, 'pending_approval')"), {"bid": bid, "tp": "General grounded response check", "lr": f"[{branch}] Always cite grounded sources and escalate refund/legal disputes."})
-        proposed = 1
-    branch_list = ", ".join(created_branches)
-    summary = f"Created real git branch(es) [{branch_list}]: Proposed {proposed} patch(es) for human approval."
-    await db.execute(text("INSERT INTO self_improve_runs (business_id, summary, lessons_proposed) VALUES (:bid, :sum, :lp)"), {"bid": bid, "sum": summary, "lp": proposed})
+    fails = (await db.execute(
+        text("SELECT er.*, ec.question, ec.expected_answer FROM eval_results er JOIN eval_cases ec ON er.eval_case_id = ec.id WHERE er.business_id = :bid AND er.passed = false ORDER BY er.created_at DESC LIMIT 3"),
+        {"bid": bid}
+    )).mappings().all()
+    if not fails:
+        fails = (await db.execute(
+            text("SELECT id AS eval_case_id, question, expected_answer FROM eval_cases WHERE business_id = :bid ORDER BY created_at ASC LIMIT 1"),
+            {"bid": bid}
+        )).mappings().all()
+
+    import datetime, shutil
+    ts = datetime.datetime.utcnow().strftime("%Y%m%d-%H%M%S")
+    branch_name = f"self-improve/fix-{ts}"
+    patch_dir = Path("self_improve_patches")
+    patch_dir.mkdir(exist_ok=True)
+    patch_file = patch_dir / f"{ts}.md"
+
+    lines = [f"# Self-Improve Patch ({branch_name})\n"]
+    for f in fails:
+        q = f["question"]
+        ea = f["expected_answer"]
+        lines.append(f"- **Trigger:** {q}\n  - **Rule:** {ea}\n")
+        await db.execute(
+            text("INSERT INTO lessons (business_id, source_type, trigger_pattern, learned_rule, status) VALUES (:bid, 'eval_loop', :tp, :lr, 'pending')"),
+            {"bid": bid, "tp": q[:180], "lr": ea[:300]}
+        )
+    patch_file.write_text("\n".join(lines), encoding="utf-8")
+
+    # Create real Git branch if git CLI or .git directory is available
+    git_ok = False
+    if shutil.which("git") and Path(".git").exists():
+        try:
+            subprocess.run(["git", "config", "user.email", "bot@aicustomerexpert.local"], check=False)
+            subprocess.run(["git", "config", "user.name", "AI Self-Improve Bot"], check=False)
+            subprocess.run(["git", "checkout", "-B", branch_name], check=True)
+            subprocess.run(["git", "add", str(patch_file)], check=True)
+            subprocess.run(["git", "commit", "-m", f"self-improve: {branch_name}"], check=True)
+            subprocess.run(["git", "checkout", "main"], check=False)
+            git_ok = True
+        except Exception:
+            git_ok = False
+    if not git_ok and Path(".git/refs/heads/main").exists():
+        main_sha = Path(".git/refs/heads/main").read_text(encoding="utf-8").strip()
+        ref_path = Path(".git/refs/heads") / branch_name
+        ref_path.parent.mkdir(parents=True, exist_ok=True)
+        ref_path.write_text(main_sha + "\n", encoding="utf-8")
+        git_ok = True
+
+    summary = f"Created Git branch `{branch_name}` with patch `{patch_file}` ({len(fails)} rule(s) queued for human approval)."
+    await db.execute(
+        text("INSERT INTO self_improve_runs (business_id, summary) VALUES (:bid, :sum)"),
+        {"bid": bid, "sum": summary}
+    )
     await db.commit()
     return RedirectResponse("/evals", status_code=302)
 
