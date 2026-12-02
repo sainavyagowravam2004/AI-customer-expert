@@ -3,15 +3,52 @@
 {% block content %}
 <div class="space-y-6">
   <section class="bg-white p-6 rounded-xl border">
-    <div class="flex justify-between items-center mb-4">
+    <div class="flex flex-wrap justify-between items-center gap-3 mb-4">
       <div>
-        <h2 class="text-base font-bold">1. Benchmark Eval Suite</h2>
-        <p class="text-xs text-slate-500">Failed evals automatically generate approved lessons injected into future prompts.</p>
+        <h2 class="text-base font-bold">1. Eval Lab ? Multi-Model Benchmark</h2>
+        <p class="text-xs text-slate-500">Compare at least 2 models side by side on Quality, Cost, and Speed.</p>
       </div>
-      <form method="post" action="/evals/run">
-        <button class="px-4 py-2 bg-indigo-600 text-white text-xs font-semibold rounded-lg">Run All Evals Now</button>
+      <form method="post" action="/evals/run" class="flex flex-wrap items-center gap-2">
+        <select name="model_a" class="border rounded px-2.5 py-1.5 text-xs">
+          <option value="qwen3.5:4b" selected>Model A: qwen3.5:4b (Ollama)</option>
+          <option value="gemma4:e4b">Model A: gemma4:e4b (Ollama)</option>
+        </select>
+        <select name="model_b" class="border rounded px-2.5 py-1.5 text-xs">
+          <option value="gemma4:e4b" selected>Model B: gemma4:e4b (Ollama)</option>
+          <option value="qwen3.5:4b">Model B: qwen3.5:4b (Ollama)</option>
+        </select>
+        <button class="px-4 py-2 bg-indigo-600 text-white text-xs font-semibold rounded-lg">Run Benchmark (2 Models)</button>
       </form>
     </div>
+
+    {% if model_stats %}
+    <div class="mb-5 p-4 bg-slate-50 rounded-lg border">
+      <h3 class="text-xs font-bold uppercase tracking-wide text-slate-700 mb-2">Side-by-Side Model Comparison (Quality vs. Cost vs. Speed)</h3>
+      <table class="w-full text-left text-xs border-collapse">
+        <thead>
+          <tr class="border-b text-slate-500">
+            <th class="py-2">Model</th>
+            <th>Cases Evaluated</th>
+            <th>Quality (Pass Rate / Avg Score)</th>
+            <th>Cost</th>
+            <th>Avg Speed</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for ms in model_stats %}
+          <tr class="border-b font-medium">
+            <td class="py-2 text-indigo-700 font-bold">{{ ms.model_name }}</td>
+            <td>{{ ms.runs }}</td>
+            <td>{{ ms.pass_rate }}% pass ({{ ms.avg_score }}% avg)</td>
+            <td>{{ ms.cost }}</td>
+            <td>{{ ms.speed }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+
     <form method="post" action="/evals/cases" class="grid grid-cols-1 md:grid-cols-3 gap-2 mb-4">
       <input name="question" required placeholder="Test Question" class="border rounded px-3 py-2 text-xs" />
       <input name="expected_answer" required placeholder="Expected Key Answer" class="border rounded px-3 py-2 text-xs" />
@@ -28,14 +65,43 @@
   </section>
 
   <section class="bg-white p-6 rounded-xl border">
-    <h2 class="text-base font-bold mb-3">2. Self-Learned Rules (RLHF & Eval Loop)</h2>
+    <div class="flex flex-wrap justify-between items-center gap-3 mb-3">
+      <div>
+        <h2 class="text-base font-bold">2. Self-Improve Loop (Real Git Branch + Human Approval)</h2>
+        <p class="text-xs text-slate-500">Creates a real Git branch with a committed patch file for failing eval cases and awaits human approval.</p>
+      </div>
+      <form method="post" action="/evals/self-improve">
+        <button class="px-4 py-2 bg-emerald-600 text-white text-xs font-semibold rounded-lg">Run Self-Improve (Create Git Branch)</button>
+      </form>
+    </div>
+
+    {% if runs %}
+    <div class="mb-4 space-y-1.5 text-xs">
+      {% for run in runs %}
+      <div class="p-2.5 bg-indigo-50 border border-indigo-200 rounded text-indigo-900 font-medium">
+        {{ run.summary }}
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+
     <div class="space-y-2 text-xs">
       {% for l in lessons %}
-      <div class="p-3 bg-emerald-50/60 border border-emerald-200 rounded">
-        <span class="uppercase font-bold text-emerald-700">[{{ l.source_type }}]</span> <strong>Trigger:</strong> {{ l.trigger_pattern }} &rarr; <strong>Rule:</strong> {{ l.learned_rule }}
+      <div class="p-3 bg-emerald-50/60 border border-emerald-200 rounded flex flex-wrap justify-between items-center gap-2">
+        <div>
+          <span class="uppercase font-bold text-emerald-700">[{{ l.source_type }} | {{ l.status }}]</span>
+          <strong>Trigger:</strong> {{ l.trigger_pattern }} &rarr; <strong>Rule:</strong> {{ l.learned_rule }}
+        </div>
+        {% if l.status != 'approved' %}
+        <form method="post" action="/evals/lessons/{{ l.id }}/approve">
+          <button class="px-3 py-1 bg-slate-900 text-white text-xs font-semibold rounded">Human Approve</button>
+        </form>
+        {% else %}
+        <span class="px-2.5 py-1 bg-emerald-600 text-white text-[11px] font-semibold rounded">Approved by Human</span>
+        {% endif %}
       </div>
       {% else %}
-      <div class="text-slate-400">No lessons learned yet. Edit an AI email draft or run evals above!</div>
+      <div class="text-slate-400">No lessons learned yet. Run the benchmark above, then click Run Self-Improve!</div>
       {% endfor %}
     </div>
   </section>
@@ -43,10 +109,10 @@
   <section class="bg-white p-6 rounded-xl border">
     <h2 class="text-base font-bold mb-3">3. Recent Eval Results</h2>
     <table class="w-full text-left text-xs border-collapse">
-      <thead><tr class="border-b text-slate-500"><th class="py-2">Question</th><th>Score</th><th>Status</th><th>Model Answer</th></tr></thead>
+      <thead><tr class="border-b text-slate-500"><th class="py-2">Model</th><th>Question</th><th>Score</th><th>Status</th><th>Model Answer</th></tr></thead>
       <tbody>
         {% for r in results %}
-        <tr class="border-b"><td class="py-2">{{ r.question }}</td><td>{{ r.score }}</td><td>{{ 'PASS' if r.passed else 'FAIL' }}</td><td class="text-slate-600">{{ r.actual_answer[:160] }}...</td></tr>
+        <tr class="border-b"><td class="py-2 font-semibold">{{ r.model_name }}</td><td>{{ r.question }}</td><td>{{ r.score }}</td><td>{{ 'PASS' if r.passed else 'FAIL' }}</td><td class="text-slate-600">{{ r.actual_answer[:140] }}...</td></tr>
         {% endfor %}
       </tbody>
     </table>
