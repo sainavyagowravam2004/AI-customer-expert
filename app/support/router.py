@@ -276,7 +276,7 @@ async def run_eval_suite(model_a: str = Form("qwen3.5:4b"), model_b: str = Form(
     if not user:
         return RedirectResponse("/login", status_code=302)
     bid = str(user["business_id"])
-    cases = (await db.execute(text("SELECT * FROM eval_cases WHERE business_id = :bid"), {"bid": bid})).mappings().all()
+    cases = (await db.execute(text("SELECT * FROM eval_cases WHERE business_id = :bid ORDER BY created_at ASC LIMIT 4"), {"bid": bid})).mappings().all()
     is_local = local_only == "1"
     for c in cases:
         for mdl in [model_a, model_b]:
