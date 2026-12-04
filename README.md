@@ -30,3 +30,4 @@ Multi-tenant AI customer support SaaS built with **Python 3.14 (async)**, **Fast
 - **Bonus B (Knowledge Check & Weekly Digest):** Re-checks sitemap/knowledge pages, moves broken/changed pages to Quarantined or Watch, and records/sends a weekly summary digest to the owner.
 - **Bonus C (Helpdesk Ticket):** Escalates human handoffs via webhook with PII masking (emails/phones) and displays the generated ticket number in chat.
 - **Bonus D (Answers from Screenshots):** Extracts text/captions from help-page screenshots so questions answered only inside a screenshot can be resolved.
+- **Bonus E (Monthly Cost Limit):** Configures a per-business monthly AI spend limit in Settings, routing new chats to a human and emailing the owner once reached.

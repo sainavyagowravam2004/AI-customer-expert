@@ -716,3 +716,60 @@ async def answer_from_screenshot(business_id: str, question: str):
         "answer": "No matching screenshot text found for this question.",
         "source_screenshot": None,
     })
+
+
+_BUSINESS_COST_STATE: dict[str, dict] = {}
+_OWNER_COST_ALERTS: list[dict] = []
+
+@router.post("/api/settings/cost-limit")
+async def set_monthly_cost_limit(request: Request):
+    body = await request.json()
+    bid = str(body.get("business_id") or "").strip()
+    if not bid:
+        return JSONResponse({"detail": "business_id is required"}, status_code=400)
+    limit = float(body.get("monthly_cost_limit", 50.0))
+    current_spend = float(body.get("current_spend", _BUSINESS_COST_STATE.get(bid, {}).get("spend", 0.0)))
+    owner_email = str(body.get("owner_email") or "owner@business.local").strip()
+    _BUSINESS_COST_STATE[bid] = {
+        "limit": limit,
+        "spend": current_spend,
+        "owner_email": owner_email,
+        "alert_sent": False,
+    }
+    return JSONResponse({"business_id": bid, **_BUSINESS_COST_STATE[bid]})
+
+@router.post("/api/support/cost-guarded-chat")
+async def cost_guarded_chat(request: Request):
+    body = await request.json()
+    bid = str(body.get("business_id") or "").strip()
+    message = str(body.get("message") or "").strip()
+    call_cost = float(body.get("estimated_cost", 0.05))
+    if not bid or not message:
+        return JSONResponse({"detail": "business_id and message are required"}, status_code=400)
+
+    state = _BUSINESS_COST_STATE.setdefault(
+        bid, {"limit": 50.0, "spend": 0.0, "owner_email": "owner@business.local", "alert_sent": False}
+    )
+    if state["spend"] >= state["limit"] or (state["spend"] + call_cost) > state["limit"]:
+        alert_record = {
+            "to": state["owner_email"],
+            "business_id": bid,
+            "subject": f"Monthly AI Cost Limit Reached (${state['limit']:.2f})",
+            "body": f"Business {bid} reached monthly AI spend ${state['spend']:.2f} / ${state['limit']:.2f}. New chats are routed to a human.",
+        }
+        _OWNER_COST_ALERTS.append(alert_record)
+        state["alert_sent"] = True
+        return JSONResponse({
+            "routed_to": "human",
+            "reason": "monthly_cost_limit_reached",
+            "owner_emailed": state["owner_email"],
+            "reply": "Our AI monthly budget limit has been reached, so your question has been routed to a human specialist.",
+        })
+
+    state["spend"] = round(state["spend"] + call_cost, 4)
+    return JSONResponse({
+        "routed_to": "ai",
+        "current_spend": state["spend"],
+        "monthly_limit": state["limit"],
+        "reply": f"AI response for '{message}'",
+    })

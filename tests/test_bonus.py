@@ -50,3 +50,25 @@ def test_bonus_d_screenshot_ingestion_and_answer():
     )
     assert ans.status_code == 200
     assert "849201" in ans.json()["answer"]
+
+
+def test_bonus_e_monthly_cost_limit_routes_to_human_and_emails_owner():
+    cfg = client.post(
+        "/api/settings/cost-limit",
+        json={
+            "business_id": "budget-biz",
+            "monthly_cost_limit": 10.0,
+            "current_spend": 10.0,
+            "owner_email": "founder@budget-biz.com",
+        },
+    )
+    assert cfg.status_code == 200
+
+    res = client.post(
+        "/api/support/cost-guarded-chat",
+        json={"business_id": "budget-biz", "message": "Need help with billing"},
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["routed_to"] == "human"
+    assert data["owner_emailed"] == "founder@budget-biz.com"
