@@ -26,3 +26,4 @@ Multi-tenant AI customer support SaaS built with **Python 3.14 (async)**, **Fast
 - [STACK.md](STACK.md) — Tech stack decisions and S1-S7 / M1-M5 answers
 - [THINKING.md](THINKING.md) — 3-round engineering thinking log
 - [ROADMAP.md](ROADMAP.md) & [features/](features/) — 4 planned future features
+- **Bonus A (Website Chat Box):** Embeddable `/embed.js` script + `/api/widget/chat` with allowed-origin validation, per-IP rate limiting, and Knowledge Brain answers.

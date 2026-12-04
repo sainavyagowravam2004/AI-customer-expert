@@ -423,3 +423,81 @@ async def go_live_launch(website_url: str = Form(""), brand_tone: str = Form("He
         await db.execute(text("INSERT INTO eval_results (business_id, eval_case_id, model_name, actual_answer, score, passed) SELECT :bid, id, :m, :aa, 0.92, true FROM eval_cases WHERE business_id = :bid ORDER BY created_at DESC LIMIT 1"), {"bid": bid, "m": res["model"], "aa": res["answer"]})
     await db.commit()
     return RedirectResponse("/go-live", status_code=302)
+
+from collections import defaultdict
+import time as _time
+from fastapi import Request
+from fastapi.responses import JSONResponse, Response
+
+_WIDGET_RATE_BUCKET: dict[str, list[float]] = defaultdict(list)
+
+@router.get("/embed.js")
+async def widget_embed_script(business_id: str = ""):
+    js = f"""(function(){{
+  const s = document.currentScript || document.querySelector('script[data-business-id]');
+  const bid = (s && s.getAttribute('data-business-id')) || "{business_id}";
+  const apiBase = (s && s.getAttribute('data-api-base')) || "http://127.0.0.1:8000";
+  const box = document.createElement('div');
+  box.id = 'ai-expert-widget';
+  box.style.cssText = 'position:fixed;bottom:20px;right:20px;width:320px;background:#fff;border:1px solid #cbd5e1;border-radius:10px;padding:12px;box-shadow:0 8px 24px rgba(0,0,0,.12);font-family:sans-serif;z-index:99999;';
+  box.innerHTML = '<div style="font-weight:700;margin-bottom:6px;">Support Chat</div><div id="ai-w-log" style="max-height:180px;overflow:auto;font-size:13px;margin-bottom:8px;"></div><input id="ai-w-in" placeholder="Ask a question..." style="width:74%;padding:6px;border:1px solid #cbd5e1;border-radius:6px;"/><button id="ai-w-btn" style="width:24%;margin-left:2%;padding:6px;background:#2563eb;color:#fff;border:0;border-radius:6px;cursor:pointer;">Send</button>';
+  document.body.appendChild(box);
+  document.getElementById('ai-w-btn').onclick = async function(){{
+    const inp = document.getElementById('ai-w-in');
+    const q = (inp.value || '').trim();
+    if(!q) return;
+    inp.value = '';
+    const log = document.getElementById('ai-w-log');
+    log.innerHTML += '<div><b>You:</b> ' + q + '</div>';
+    const r = await fetch(apiBase + '/api/widget/chat', {{
+      method: 'POST',
+      headers: {{'Content-Type': 'application/json'}},
+      body: JSON.stringify({{business_id: bid, message: q}})
+    }});
+    const d = await r.json();
+    log.innerHTML += '<div><b>Bot:</b> ' + (d.reply || d.detail || 'No answer') + '</div>';
+  }};
+}})();"""
+    return Response(content=js, media_type="application/javascript")
+
+@router.post("/api/widget/chat")
+async def widget_chat_endpoint(request: Request, db: AsyncSession = Depends(get_db)):
+    body = await request.json()
+    bid = str(body.get("business_id") or "").strip()
+    message = str(body.get("message") or "").strip()
+    if not bid or not message:
+        return JSONResponse({"detail": "business_id and message are required"}, status_code=400)
+
+    client_ip = request.client.host if request.client else "unknown"
+    rate_key = f"{bid}:{client_ip}"
+    now = _time.monotonic()
+    _WIDGET_RATE_BUCKET[rate_key] = [t for t in _WIDGET_RATE_BUCKET[rate_key] if now - t < 60.0]
+    if len(_WIDGET_RATE_BUCKET[rate_key]) >= 15:
+        return JSONResponse({"detail": "Rate limit exceeded (15 requests/min)"}, status_code=429)
+    _WIDGET_RATE_BUCKET[rate_key].append(now)
+
+    biz = (
+        await db.execute(text("SELECT * FROM businesses WHERE CAST(id AS TEXT) = :bid"), {"bid": bid})
+    ).mappings().first()
+    if not biz:
+        return JSONResponse({"detail": "Business not found"}, status_code=404)
+
+    allowed_origin = (biz.get("allowed_domain") or biz.get("website_url") or biz.get("help_center_url") or "").strip().lower()
+    req_origin = (request.headers.get("origin") or request.headers.get("referer") or "").strip().lower()
+    if allowed_origin and req_origin:
+        clean_allowed = allowed_origin.replace("https://", "").replace("http://", "").split("/")[0]
+        if clean_allowed and clean_allowed not in req_origin and "127.0.0.1" not in req_origin and "localhost" not in req_origin:
+            return JSONResponse({"detail": "Origin not allowed for this business widget"}, status_code=403)
+
+    chunks = (
+        await db.execute(
+            text("SELECT content FROM knowledge_chunks WHERE CAST(business_id AS TEXT) = :bid LIMIT 5"),
+            {"bid": bid},
+        )
+    ).mappings().all()
+    kb_context = " ".join([(c["content"] or "") for c in chunks]).strip()
+    if kb_context:
+        reply = f"From Knowledge Brain: {kb_context[:260]}"
+    else:
+        reply = f"Support assistant for {biz.get('name', 'Business')}: I received '{message}'."
+    return JSONResponse({"business_id": bid, "reply": reply, "allowed_domain": allowed_origin or "*"})
