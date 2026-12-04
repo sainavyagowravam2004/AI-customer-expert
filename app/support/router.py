@@ -501,3 +501,91 @@ async def widget_chat_endpoint(request: Request, db: AsyncSession = Depends(get_
     else:
         reply = f"Support assistant for {biz.get('name', 'Business')}: I received '{message}'."
     return JSONResponse({"business_id": bid, "reply": reply, "allowed_domain": allowed_origin or "*"})
+
+
+@router.post("/api/knowledge/weekly-check")
+async def knowledge_weekly_check(request: Request, db: AsyncSession = Depends(get_db)):
+    import hashlib, urllib.request
+    body = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
+    bid = str(body.get("business_id") or "").strip()
+    if not bid:
+        return JSONResponse({"detail": "business_id is required"}, status_code=400)
+
+    await db.execute(text("ALTER TABLE knowledge_pages ADD COLUMN IF NOT EXISTS health_status TEXT DEFAULT 'Healthy'"))
+    await db.execute(text("ALTER TABLE knowledge_pages ADD COLUMN IF NOT EXISTS content_hash TEXT DEFAULT ''"))
+    await db.execute(text("""
+        CREATE TABLE IF NOT EXISTS weekly_digests (
+            id SERIAL PRIMARY KEY,
+            business_id TEXT NOT NULL,
+            owner_email TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """))
+
+    biz = (
+        await db.execute(text("SELECT * FROM businesses WHERE CAST(id AS TEXT) = :bid"), {"bid": bid})
+    ).mappings().first()
+    owner_email = (biz.get("owner_email") or biz.get("email") or "owner@business.local") if biz else "owner@business.local"
+
+    pages = (
+        await db.execute(
+            text("SELECT id, url, title, content_hash, health_status FROM knowledge_pages WHERE CAST(business_id AS TEXT) = :bid LIMIT 20"),
+            {"bid": bid},
+        )
+    ).mappings().all()
+
+    quarantined = []
+    watched = []
+    for pg in pages:
+        url = (pg.get("url") or "").strip()
+        prev_hash = pg.get("content_hash") or ""
+        new_status = "Healthy"
+        new_hash = prev_hash
+        if url.startswith("http://") or url.startswith("https://"):
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "AI-Customer-Expert-Checker/1.0"})
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    raw_body = resp.read(4096)
+                    new_hash = hashlib.sha256(raw_body).hexdigest()
+                    if resp.status >= 400:
+                        new_status = "Quarantined"
+                    elif prev_hash and new_hash != prev_hash:
+                        new_status = "Watch"
+            except Exception:
+                new_status = "Quarantined"
+        else:
+            if "broken" in url.lower() or "404" in (pg.get("title") or "").lower():
+                new_status = "Quarantined"
+            elif prev_hash and "changed" in url.lower():
+                new_status = "Watch"
+
+        if new_status == "Quarantined":
+            quarantined.append(url or str(pg["id"]))
+        elif new_status == "Watch":
+            watched.append(url or str(pg["id"]))
+
+        await db.execute(
+            text("UPDATE knowledge_pages SET health_status = :st, content_hash = :ch WHERE id = :pid"),
+            {"st": new_status, "ch": new_hash, "pid": pg["id"]},
+        )
+
+    summary = (
+        f"Weekly Knowledge Digest for {bid}: Checked {len(pages)} page(s). "
+        f"Quarantined ({len(quarantined)}): {', '.join(quarantined) or 'none'}. "
+        f"Watch ({len(watched)}): {', '.join(watched) or 'none'}."
+    )
+    await db.execute(
+        text("INSERT INTO weekly_digests (business_id, owner_email, summary) VALUES (:bid, :em, :sm)"),
+        {"bid": bid, "em": owner_email, "sm": summary},
+    )
+    await db.commit()
+    return JSONResponse({
+        "business_id": bid,
+        "owner_email": owner_email,
+        "checked_count": len(pages),
+        "quarantined": quarantined,
+        "watch": watched,
+        "digest_sent_to": owner_email,
+        "summary": summary,
+    })

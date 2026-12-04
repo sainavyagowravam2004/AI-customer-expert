@@ -11,3 +11,8 @@ def test_bonus_a_embed_script_and_validation():
 
     bad = client.post("/api/widget/chat", json={"business_id": "", "message": ""})
     assert bad.status_code == 400
+
+
+def test_bonus_b_weekly_check_validation():
+    res = client.post("/api/knowledge/weekly-check", json={"business_id": ""})
+    assert res.status_code == 400

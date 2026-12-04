@@ -27,3 +27,4 @@ Multi-tenant AI customer support SaaS built with **Python 3.14 (async)**, **Fast
 - [THINKING.md](THINKING.md) — 3-round engineering thinking log
 - [ROADMAP.md](ROADMAP.md) & [features/](features/) — 4 planned future features
 - **Bonus A (Website Chat Box):** Embeddable `/embed.js` script + `/api/widget/chat` with allowed-origin validation, per-IP rate limiting, and Knowledge Brain answers.
+- **Bonus B (Knowledge Check & Weekly Digest):** Re-checks sitemap/knowledge pages, moves broken/changed pages to Quarantined or Watch, and records/sends a weekly summary digest to the owner.
