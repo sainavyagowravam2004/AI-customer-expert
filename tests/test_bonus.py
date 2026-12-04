@@ -33,3 +33,20 @@ def test_bonus_c_helpdesk_ticket_masks_pii():
     assert "user@example.com" not in data["masked_message"]
     assert "98765" not in data["masked_message"]
     assert data["ticket_number"] in data["chat_reply"]
+
+
+def test_bonus_d_screenshot_ingestion_and_answer():
+    html_page = '<p>Help doc</p><img src="2fa-code.png" alt="Backup recovery code is 849201 inside screenshot">'
+    ing = client.post(
+        "/api/knowledge/ingest-screenshots",
+        json={"business_id": "demo-biz", "html": html_page},
+    )
+    assert ing.status_code == 200
+    assert ing.json()["extracted_count"] == 1
+
+    ans = client.get(
+        "/api/knowledge/screenshot-answer",
+        params={"business_id": "demo-biz", "question": "What is the backup recovery code shown in the screenshot?"},
+    )
+    assert ans.status_code == 200
+    assert "849201" in ans.json()["answer"]

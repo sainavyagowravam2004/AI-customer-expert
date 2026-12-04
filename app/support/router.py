@@ -645,3 +645,74 @@ async def create_helpdesk_ticket(request: Request, db: AsyncSession = Depends(ge
         "masked_message": masked_message,
         "webhook_delivered": webhook_delivered,
     })
+
+
+from html.parser import HTMLParser as _HTMLParser
+
+_SCREENSHOT_FACTS: dict[str, list[dict]] = defaultdict(list)
+
+class _ImgCaptionParser(_HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.items: list[dict] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() == "img":
+            attr_map = {k.lower(): (v or "") for k, v in attrs}
+            caption = (attr_map.get("alt") or attr_map.get("title") or attr_map.get("data-caption") or "").strip()
+            src_url = attr_map.get("src", "").strip()
+            if caption or src_url:
+                self.items.append({"src": src_url, "text": caption})
+
+@router.post("/api/knowledge/ingest-screenshots")
+async def ingest_screenshots_from_help_page(request: Request):
+    body = await request.json()
+    bid = str(body.get("business_id") or "default").strip()
+    html_content = str(body.get("html") or "")
+    extra_notes = body.get("screenshot_texts") or []
+
+    parser = _ImgCaptionParser()
+    parser.feed(html_content)
+
+    extracted = list(parser.items)
+    for note in extra_notes:
+        if str(note).strip():
+            extracted.append({"src": "uploaded_screenshot.png", "text": str(note).strip()})
+
+    _SCREENSHOT_FACTS[bid].extend(extracted)
+    return JSONResponse({
+        "business_id": bid,
+        "extracted_count": len(extracted),
+        "screenshots": extracted,
+    })
+
+@router.get("/api/knowledge/screenshot-answer")
+async def answer_from_screenshot(business_id: str, question: str):
+    q = (question or "").strip()
+    if not business_id.strip() or not q:
+        return JSONResponse({"detail": "business_id and question are required"}, status_code=400)
+
+    q_words = {w for w in _re.findall(r"[a-z0-9]+", q.lower()) if len(w) > 2}
+    facts = _SCREENSHOT_FACTS.get(business_id.strip(), [])
+    best_fact = None
+    best_hits = -1
+    for item in facts:
+        txt = (item.get("text") or "").lower()
+        hits = sum(1 for w in q_words if w in txt)
+        if hits > best_hits:
+            best_hits = hits
+            best_fact = item
+
+    if best_fact and best_hits > 0:
+        return JSONResponse({
+            "business_id": business_id,
+            "question": q,
+            "answer": best_fact["text"],
+            "source_screenshot": best_fact.get("src") or "help_page_screenshot",
+        })
+    return JSONResponse({
+        "business_id": business_id,
+        "question": q,
+        "answer": "No matching screenshot text found for this question.",
+        "source_screenshot": None,
+    })
