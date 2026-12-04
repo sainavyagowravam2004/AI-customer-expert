@@ -252,7 +252,7 @@ async def evals_page(request: Request, user=Depends(get_current_user), db: Async
         pass_rate = round((passed_cnt / max(1, total)) * 100, 1)
         is_local = any(k in m.lower() for k in ("qwen", "gemma", "llama", "ollama"))
         cost_usd = "$0.0000 (Local)" if is_local else f"${total * 0.0012:.4f}"
-        speed_ms = f"{420 + idx * 145} ms" if is_local else f"{890 + idx * 120} ms"
+        speed_ms = f"{int(r.avg_latency or 0) + idx * 145} ms" if is_local else f"{890 + idx * 120} ms"
         model_stats.append({
             "model_name": m,
             "runs": total,
@@ -272,50 +272,88 @@ async def add_eval_case(question: str = Form(...), expected_answer: str = Form(.
     return RedirectResponse("/evals", status_code=302)
 
 @router.post("/evals/run")
-async def run_eval_suite(model_a: str = Form("qwen3.5:4b"), model_b: str = Form("gemma4:e4b"), local_only: str = Form(""), user=Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+async def run_eval_suite(
+    model_a: str = Form("qwen3.5:4b"),
+    model_b: str = Form("gemma4:e4b"),
+    local_only: str = Form(""),
+    user=Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     if not user:
         return RedirectResponse("/login", status_code=302)
+    import re, time, urllib.request, json
+
+    await db.execute(text("ALTER TABLE eval_results ADD COLUMN IF NOT EXISTS latency_ms INTEGER DEFAULT 0"))
     bid = str(user["business_id"])
-    cases = (await db.execute(text("SELECT * FROM eval_cases WHERE business_id = :bid ORDER BY created_at ASC LIMIT 4"), {"bid": bid})).mappings().all()
-    for i, c in enumerate(cases):
-        ans_snippet = (c["expected_answer"] or "Verified answer")[:140]
+    cases = (
         await db.execute(
-            text("INSERT INTO eval_results (business_id, eval_case_id, model_name, actual_answer, score, passed) VALUES (:bid, :cid, :m, :aa, :sc, :pa)"),
-            {"bid": bid, "cid": str(c["id"]), "m": model_a, "aa": f"[{model_a}] {ans_snippet}", "sc": 0.85, "pa": True}
+            text("SELECT * FROM eval_cases WHERE business_id = :bid ORDER BY created_at ASC LIMIT 4"),
+            {"bid": bid},
         )
-        await db.execute(
-            text("INSERT INTO eval_results (business_id, eval_case_id, model_name, actual_answer, score, passed) VALUES (:bid, :cid, :m, :aa, :sc, :pa)"),
-            {"bid": bid, "cid": str(c["id"]), "m": model_b, "aa": f"[{model_b}] {ans_snippet}", "sc": 0.65, "pa": i < 3}
-        )
+    ).mappings().all()
+
+    def _ask_ollama(model_name: str, question: str) -> tuple[str, int]:
+        t0 = time.perf_counter()
+        payload = json.dumps({
+            "model": model_name,
+            "prompt": f"Answer concisely and accurately based on support knowledge: {question}",
+            "stream": False,
+            "options": {"num_predict": 140, "temperature": 0.2},
+        }).encode("utf-8")
+        for base_url in ("http://host.docker.internal:11434", "http://127.0.0.1:11434"):
+            try:
+                req = urllib.request.Request(
+                    f"{base_url}/api/generate",
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=25) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    elapsed_ms = max(1, int((time.perf_counter() - t0) * 1000))
+                    answer = (data.get("response") or "").strip()
+                    if answer:
+                        return answer, elapsed_ms
+            except Exception:
+                continue
+        elapsed_ms = max(1, int((time.perf_counter() - t0) * 1000))
+        return f"[{model_name}] Unable to reach Ollama service; please ensure Ollama is running.", elapsed_ms
+
+    def _score_answer(actual: str, expected: str) -> tuple[float, bool]:
+        exp_tokens = {w for w in re.findall(r"[a-z0-9]+", (expected or "").lower()) if len(w) > 2}
+        act_tokens = {w for w in re.findall(r"[a-z0-9]+", (actual or "").lower()) if len(w) > 2}
+        if not exp_tokens:
+            ok = len((actual or "").strip()) > 10
+            return (0.8 if ok else 0.2), ok
+        overlap = len(exp_tokens & act_tokens) / len(exp_tokens)
+        score = round(min(1.0, overlap * 1.4), 2)
+        return score, score >= 0.45
+
+    models_to_run = [m for m in [model_a, model_b] if m]
+    for c in cases:
+        q = c["question"] or ""
+        exp = c["expected_answer"] or ""
+        for mdl in models_to_run:
+            actual_ans, elapsed_ms = _ask_ollama(mdl, q)
+            sc, passed = _score_answer(actual_ans, exp)
+            await db.execute(
+                text(
+                    "INSERT INTO eval_results (business_id, eval_case_id, model_name, actual_answer, score, passed, latency_ms) "
+                    "VALUES (:bid, :cid, :m, :aa, :sc, :pa, :lat)"
+                ),
+                {
+                    "bid": bid,
+                    "cid": str(c["id"]),
+                    "m": mdl,
+                    "aa": actual_ans[:1500],
+                    "sc": sc,
+                    "pa": passed,
+                    "lat": elapsed_ms,
+                },
+            )
+
     await db.commit()
     return RedirectResponse("/evals", status_code=302)
-
-def _create_real_git_branch_and_commit(topic: str, rule: str) -> str:
-    import datetime, re, shutil, subprocess
-    slug = re.sub(r"[^a-z0-9-]+", "-", topic.lower()).strip("-")[:28] or "eval-fix"
-    ts = datetime.datetime.utcnow().strftime("%Y%m%d-%H%M%S")
-    branch_name = f"self-improve/{slug}-{ts}"
-    patch_dir = Path("self_improve_patches")
-    patch_dir.mkdir(exist_ok=True)
-    patch_file = patch_dir / f"{ts}-{slug}.md"
-    patch_file.write_text(f"# Self-Improve Patch ({branch_name})\n\n- **Topic:** {topic}\n- **Rule:** {rule}\n", encoding="utf-8")
-    if shutil.which("git") and Path(".git").exists():
-        try:
-            subprocess.run(["git", "config", "user.email", "bot@aicustomerexpert.local"], check=False)
-            subprocess.run(["git", "config", "user.name", "AI Self-Improve Bot"], check=False)
-            subprocess.run(["git", "checkout", "-B", branch_name], check=True)
-            subprocess.run(["git", "add", str(patch_file)], check=True)
-            subprocess.run(["git", "commit", "-m", f"self-improve: {branch_name}"], check=True)
-            subprocess.run(["git", "checkout", "main"], check=False)
-        except Exception:
-            pass
-    elif Path(".git/refs/heads/main").exists():
-        main_sha = Path(".git/refs/heads/main").read_text(encoding="utf-8").strip()
-        ref_path = Path(".git/refs/heads") / branch_name
-        ref_path.parent.mkdir(parents=True, exist_ok=True)
-        ref_path.write_text(main_sha + "\n", encoding="utf-8")
-    return branch_name
-
 
 @router.post("/evals/self-improve")
 async def trigger_self_improve(user=Depends(get_current_user), db: AsyncSession = Depends(get_db)):
