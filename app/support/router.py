@@ -589,3 +589,59 @@ async def knowledge_weekly_check(request: Request, db: AsyncSession = Depends(ge
         "digest_sent_to": owner_email,
         "summary": summary,
     })
+
+
+import re as _re
+import uuid as _uuid
+
+_RECEIVED_TICKETS: list[dict] = []
+
+def _mask_pii_text(text_val: str) -> str:
+    masked = _re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[REDACTED_EMAIL]", text_val or "")
+    masked = _re.sub(r"(\+?\d[\d\s().-]{7,}\d)", "[REDACTED_PHONE]", masked)
+    return masked
+
+@router.post("/api/webhooks/helpdesk-test")
+async def helpdesk_test_webhook(request: Request):
+    payload = await request.json()
+    _RECEIVED_TICKETS.append(payload)
+    return JSONResponse({"received": True, "ticket_id": payload.get("ticket_id"), "total_received": len(_RECEIVED_TICKETS)})
+
+@router.post("/api/support/escalate-ticket")
+async def create_helpdesk_ticket(request: Request, db: AsyncSession = Depends(get_db)):
+    body = await request.json()
+    bid = str(body.get("business_id") or "default").strip()
+    message = str(body.get("message") or "").strip()
+    webhook_url = str(body.get("webhook_url") or "http://127.0.0.1:8000/api/webhooks/helpdesk-test").strip()
+    if not message:
+        return JSONResponse({"detail": "message is required"}, status_code=400)
+
+    masked_message = _mask_pii_text(message)
+    ticket_id = f"TKT-{_uuid.uuid4().hex[:8].upper()}"
+    ticket_payload = {
+        "ticket_id": ticket_id,
+        "business_id": bid,
+        "status": "escalated_to_human",
+        "masked_message": masked_message,
+    }
+
+    webhook_delivered = False
+    if webhook_url.startswith("http://") or webhook_url.startswith("https://"):
+        try:
+            req = urllib.request.Request(
+                webhook_url,
+                data=json.dumps(ticket_payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                webhook_delivered = 200 <= resp.status < 300
+        except Exception:
+            webhook_delivered = False
+
+    return JSONResponse({
+        "ticket_number": ticket_id,
+        "chat_reply": f"Escalated to a human agent. Ticket #{ticket_id} created: {masked_message}",
+        "masked_message": masked_message,
+        "webhook_delivered": webhook_delivered,
+    })
