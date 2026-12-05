@@ -1,5 +1,38 @@
 {% extends "base.html" %}
-{% block title %}Knowledge Brain — Hybrid RAG{% endblock %}
+{% block title %}Knowledge Brain — Hybrid RAG<div id="bonus-bd-panel" style="margin-top:24px;padding:18px;border:1px solid #d1d5db;border-radius:10px;background:#ffffff;">
+  <h3 style="margin-top:0;">Weekly Knowledge Check &amp; Screenshot Q&amp;A</h3>
+  <div style="margin-bottom:14px;">
+    <button type="button" onclick="runWeeklyCheckB()" style="padding:8px 14px;background:#4f46e5;color:#fff;border:none;border-radius:6px;cursor:pointer;">Run Weekly Knowledge Check</button>
+    <pre id="out-bonus-b" style="margin-top:8px;background:#f8fafc;padding:10px;border-radius:6px;white-space:pre-wrap;"></pre>
+  </div>
+  <hr style="margin:14px 0;border:none;border-top:1px solid #e5e7eb;">
+  <div>
+    <input id="cap-bonus-d" type="text" value="Geocoding Setup: Go to Settings -> API Keys and toggle Enable Google Maps Geocoding ON." style="width:65%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;">
+    <button type="button" onclick="ingestScreenshotD()" style="padding:7px 12px;background:#4f46e5;color:#fff;border:none;border-radius:6px;cursor:pointer;">Ingest Screenshot Note</button>
+    <br><br>
+    <input id="q-bonus-d" type="text" value="How do I enable Google Maps geocoding?" style="width:65%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;">
+    <button type="button" onclick="askScreenshotD()" style="padding:7px 12px;background:#0f766e;color:#fff;border:none;border-radius:6px;cursor:pointer;">Ask Screenshot Q&amp;A</button>
+    <pre id="out-bonus-d" style="margin-top:8px;background:#f8fafc;padding:10px;border-radius:6px;white-space:pre-wrap;"></pre>
+  </div>
+</div>
+<script>
+const BID_BD = "4d37fdc8-ce95-4e81-a563-62a56b1d9d36";
+async function runWeeklyCheckB(){
+  const r = await fetch("/api/knowledge/weekly-check",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:BID_BD})});
+  document.getElementById("out-bonus-b").textContent = JSON.stringify(await r.json(),null,2);
+}
+async function ingestScreenshotD(){
+  const cap = document.getElementById("cap-bonus-d").value;
+  const r = await fetch("/api/knowledge/ingest-screenshots",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:BID_BD,screenshot_texts:[cap]})});
+  document.getElementById("out-bonus-d").textContent = JSON.stringify(await r.json(),null,2);
+}
+async function askScreenshotD(){
+  const q = encodeURIComponent(document.getElementById("q-bonus-d").value);
+  const r = await fetch("/api/knowledge/screenshot-answer?business_id="+BID_BD+"&question="+q);
+  document.getElementById("out-bonus-d").textContent = JSON.stringify(await r.json(),null,2);
+}
+</script>
+{% endblock %}
 {% block content %}
 <div class="space-y-8">
   <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -74,4 +107,38 @@
     </table>
   </section>
 </div>
+<div id="bonus-bd-panel" style="margin-top:24px;padding:18px;border:1px solid #d1d5db;border-radius:10px;background:#ffffff;">
+  <h3 style="margin-top:0;">Weekly Knowledge Check &amp; Screenshot Q&amp;A</h3>
+  <div style="margin-bottom:14px;">
+    <button type="button" onclick="runWeeklyCheckB()" style="padding:8px 14px;background:#4f46e5;color:#fff;border:none;border-radius:6px;cursor:pointer;">Run Weekly Knowledge Check</button>
+    <pre id="out-bonus-b" style="margin-top:8px;background:#f8fafc;padding:10px;border-radius:6px;white-space:pre-wrap;"></pre>
+  </div>
+  <hr style="margin:14px 0;border:none;border-top:1px solid #e5e7eb;">
+  <div>
+    <input id="cap-bonus-d" type="text" value="Geocoding Setup: Go to Settings -> API Keys and toggle Enable Google Maps Geocoding ON." style="width:65%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;">
+    <button type="button" onclick="ingestScreenshotD()" style="padding:7px 12px;background:#4f46e5;color:#fff;border:none;border-radius:6px;cursor:pointer;">Ingest Screenshot Note</button>
+    <br><br>
+    <input id="q-bonus-d" type="text" value="How do I enable Google Maps geocoding?" style="width:65%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;">
+    <button type="button" onclick="askScreenshotD()" style="padding:7px 12px;background:#0f766e;color:#fff;border:none;border-radius:6px;cursor:pointer;">Ask Screenshot Q&amp;A</button>
+    <pre id="out-bonus-d" style="margin-top:8px;background:#f8fafc;padding:10px;border-radius:6px;white-space:pre-wrap;"></pre>
+  </div>
+</div>
+<script>
+const BID_BD = "4d37fdc8-ce95-4e81-a563-62a56b1d9d36";
+async function runWeeklyCheckB(){
+  const r = await fetch("/api/knowledge/weekly-check",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:BID_BD})});
+  document.getElementById("out-bonus-b").textContent = JSON.stringify(await r.json(),null,2);
+}
+async function ingestScreenshotD(){
+  const cap = document.getElementById("cap-bonus-d").value;
+  const r = await fetch("/api/knowledge/ingest-screenshots",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:BID_BD,screenshot_texts:[cap]})});
+  document.getElementById("out-bonus-d").textContent = JSON.stringify(await r.json(),null,2);
+}
+async function askScreenshotD(){
+  const q = encodeURIComponent(document.getElementById("q-bonus-d").value);
+  const r = await fetch("/api/knowledge/screenshot-answer?business_id="+BID_BD+"&question="+q);
+  document.getElementById("out-bonus-d").textContent = JSON.stringify(await r.json(),null,2);
+}
+</script>
 {% endblock %}
+

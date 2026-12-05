@@ -1,5 +1,26 @@
 {% extends "base.html" %}
-{% block title %}Workspace & Settings{% endblock %}
+{% block title %}Workspace & Settings<div id="bonus-e-panel" style="margin-top:24px;padding:18px;border:1px solid #d1d5db;border-radius:10px;background:#ffffff;">
+  <h3 style="margin-top:0;">Monthly AI Cost Limit &amp; Human Specialist Routing</h3>
+  <label>Monthly Limit ($): <input id="lim-bonus-e" type="number" step="0.01" value="0.05" style="width:90px;padding:6px;border:1px solid #cbd5e1;border-radius:6px;"></label>
+  <label style="margin-left:10px;">Current Spend ($): <input id="spd-bonus-e" type="number" step="0.01" value="0.04" style="width:90px;padding:6px;border:1px solid #cbd5e1;border-radius:6px;"></label>
+  <button type="button" onclick="saveCostLimitE()" style="margin-left:10px;padding:7px 12px;background:#4f46e5;color:#fff;border:none;border-radius:6px;cursor:pointer;">Save Cost Limit</button>
+  <button type="button" onclick="testGuardedChatE()" style="margin-left:6px;padding:7px 12px;background:#0f766e;color:#fff;border:none;border-radius:6px;cursor:pointer;">Test Cost-Guarded Chat</button>
+  <pre id="out-bonus-e" style="margin-top:8px;background:#f8fafc;padding:10px;border-radius:6px;white-space:pre-wrap;"></pre>
+</div>
+<script>
+const BID_E = "4d37fdc8-ce95-4e81-a563-62a56b1d9d36";
+async function saveCostLimitE(){
+  const limit = parseFloat(document.getElementById("lim-bonus-e").value || "50");
+  const spend = parseFloat(document.getElementById("spd-bonus-e").value || "0");
+  const r = await fetch("/api/settings/cost-limit",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:BID_E,monthly_cost_limit:limit,current_spend:spend,owner_email:"owner@business.local"})});
+  document.getElementById("out-bonus-e").textContent = JSON.stringify(await r.json(),null,2);
+}
+async function testGuardedChatE(){
+  const r = await fetch("/api/support/cost-guarded-chat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:BID_E,message:"Check account status"})});
+  document.getElementById("out-bonus-e").textContent = JSON.stringify(await r.json(),null,2);
+}
+</script>
+{% endblock %}
 {% block content %}
 <div class="space-y-8">
   <section class="bg-white p-6 rounded-xl border border-slate-200">
@@ -101,4 +122,26 @@
     </div>
   </section>
 </div>
+<div id="bonus-e-panel" style="margin-top:24px;padding:18px;border:1px solid #d1d5db;border-radius:10px;background:#ffffff;">
+  <h3 style="margin-top:0;">Monthly AI Cost Limit &amp; Human Specialist Routing</h3>
+  <label>Monthly Limit ($): <input id="lim-bonus-e" type="number" step="0.01" value="0.05" style="width:90px;padding:6px;border:1px solid #cbd5e1;border-radius:6px;"></label>
+  <label style="margin-left:10px;">Current Spend ($): <input id="spd-bonus-e" type="number" step="0.01" value="0.04" style="width:90px;padding:6px;border:1px solid #cbd5e1;border-radius:6px;"></label>
+  <button type="button" onclick="saveCostLimitE()" style="margin-left:10px;padding:7px 12px;background:#4f46e5;color:#fff;border:none;border-radius:6px;cursor:pointer;">Save Cost Limit</button>
+  <button type="button" onclick="testGuardedChatE()" style="margin-left:6px;padding:7px 12px;background:#0f766e;color:#fff;border:none;border-radius:6px;cursor:pointer;">Test Cost-Guarded Chat</button>
+  <pre id="out-bonus-e" style="margin-top:8px;background:#f8fafc;padding:10px;border-radius:6px;white-space:pre-wrap;"></pre>
+</div>
+<script>
+const BID_E = "4d37fdc8-ce95-4e81-a563-62a56b1d9d36";
+async function saveCostLimitE(){
+  const limit = parseFloat(document.getElementById("lim-bonus-e").value || "50");
+  const spend = parseFloat(document.getElementById("spd-bonus-e").value || "0");
+  const r = await fetch("/api/settings/cost-limit",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:BID_E,monthly_cost_limit:limit,current_spend:spend,owner_email:"owner@business.local"})});
+  document.getElementById("out-bonus-e").textContent = JSON.stringify(await r.json(),null,2);
+}
+async function testGuardedChatE(){
+  const r = await fetch("/api/support/cost-guarded-chat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:BID_E,message:"Check account status"})});
+  document.getElementById("out-bonus-e").textContent = JSON.stringify(await r.json(),null,2);
+}
+</script>
 {% endblock %}
+
