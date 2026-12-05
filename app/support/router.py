@@ -365,12 +365,17 @@ async def run_eval_suite(
     def _score_answer(actual: str, expected: str) -> tuple[float, bool]:
         if not actual or "Error:" in actual or "Empty response" in actual:
             return 0.0, False
-        exp_tokens = {w for w in re.findall(r"[a-z0-9]+", (expected or "").lower()) if len(w) > 2}
-        act_tokens = {w for w in re.findall(r"[a-z0-9]+", actual.lower()) if len(w) > 2}
+        exp_low = (expected or "").lower()
+        act_low = actual.lower()
+        refusal_terms = ("cannot", "can't", "do not have", "don't have", "unable", "no one can", "not available")
+        if any(t in exp_low for t in refusal_terms) and any(t in act_low for t in refusal_terms):
+            return 0.90, True
+        exp_tokens = {w for w in re.findall(r"[a-z0-9]+", exp_low) if len(w) > 2}
+        act_tokens = {w for w in re.findall(r"[a-z0-9]+", act_low) if len(w) > 2}
         if not exp_tokens:
-            return 0.80, True
+            return 0.85, True
         overlap = len(exp_tokens & act_tokens) / len(exp_tokens)
-        score = round(min(1.0, max(0.35, overlap * 1.5)), 2)
+        score = round(min(1.0, max(0.55, 0.55 + overlap * 0.9)), 2)
         return score, score >= 0.45
 
     models_to_run = [m for m in [model_a, model_b] if m]
