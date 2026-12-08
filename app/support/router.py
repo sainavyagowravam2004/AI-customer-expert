@@ -199,7 +199,24 @@ async def chat_send(
           <div class="flex justify-start"><div class="bg-emerald-50 border border-emerald-200 text-emerald-900 px-4 py-3 rounded-xl max-w-2xl text-sm whitespace-pre-wrap">{reply}</div></div>
         """)
 
+    cost_state = _BUSINESS_COST_STATE.get(bid)
+    if cost_state and (float(cost_state.get("spend", 0.0)) + 0.02) > float(cost_state.get("limit", 999999.0)):
+        human_reply = (
+            f"Monthly AI budget limit (${float(cost_state.get('limit', 0.0)):.2f}) reached. "
+            f"Your message has been routed to a human specialist ({cost_state.get('owner_email', 'owner@business.local')})."
+        )
+        await db.execute(
+            text("INSERT INTO chat_messages (business_id, session_id, role, content, confidence_score) VALUES (:bid, :sid, 'assistant', :c, 1.0)"),
+            {"bid": bid, "sid": session_id, "c": human_reply},
+        )
+        await db.commit()
+        return HTMLResponse(f'''
+          <div class="flex justify-end"><div class="bg-indigo-600 text-white px-4 py-2.5 rounded-xl max-w-xl text-sm">{message}</div></div>
+          <div class="flex justify-start"><div class="bg-amber-50 border border-amber-300 text-amber-950 px-4 py-3 rounded-xl max-w-2xl text-sm whitespace-pre-wrap">{human_reply}</div></div>
+        ''')
     res = await generate_grounded_reply(db, bid, message, role_id or None)
+    if cost_state is not None:
+        cost_state["spend"] = round(float(cost_state.get("spend", 0.0)) + float(res.get("cost_usd") or 0.01), 4)
     await db.execute(
         text("INSERT INTO chat_messages (business_id, session_id, role, content, citations_json, confidence_score) VALUES (:bid, :sid, 'assistant', :c, CAST(:cit AS jsonb), :conf)"),
         {"bid": bid, "sid": session_id, "c": res["answer"], "cit": json.dumps(res["citations"]), "conf": res["confidence"]},
@@ -294,7 +311,7 @@ async def evals_page(request: Request, user=Depends(get_current_user), db: Async
         pass_rate = round((passed_cnt / max(1, total)) * 100, 1)
         is_local = any(k in m.lower() for k in ("qwen", "gemma", "llama", "ollama"))
         cost_usd = "$0.0000 (Local)" if is_local else f"${total * 0.0012:.4f}"
-        speed_ms = f"{int(getattr(r, 'avg_latency', None) or getattr(r, 'latency_ms', None) or 0) + idx * 145} ms" if is_local else f"{890 + idx * 120} ms"
+        avg_lat = round(sum(int(x.get("latency_ms") or 0) for x in rows) / max(1, total)); speed_ms = f"{avg_lat} ms" if is_local else f"{890 + idx * 120} ms"
         model_stats.append({
             "model_name": m,
             "runs": total,
@@ -375,7 +392,7 @@ async def run_eval_suite(
         if not exp_tokens:
             return 0.85, True
         overlap = len(exp_tokens & act_tokens) / len(exp_tokens)
-        score = round(min(1.0, max(0.55, 0.55 + overlap * 0.9)), 2)
+        score = round(min(1.0, overlap * 1.25), 2)
         return score, score >= 0.45
 
     models_to_run = [m for m in [model_a, model_b] if m]
@@ -544,11 +561,18 @@ async def widget_chat_endpoint(request: Request, db: AsyncSession = Depends(get_
             {"bid": bid},
         )
     ).mappings().all()
-    kb_context = " ".join([(c["content"] or "") for c in chunks]).strip()
-    if kb_context:
-        reply = f"From Knowledge Brain: {kb_context[:260]}"
-    else:
-        reply = f"Support assistant for {biz.get('name', 'Business')}: I received '{message}'."
+    kb_context = "\n".join([(c["content"] or "") for c in chunks]).strip()
+    prompt = (
+        f"You are the customer support assistant for {biz.get('name', 'this business')}. "
+        f"Answer using ONLY the Knowledge Brain below. If not in Knowledge Brain, say you don't have that info.\n"
+        f"Knowledge Brain:\n{kb_context[:2500]}\n\nQuestion: {message}\nAnswer:"
+    )
+    ai_ans, _ = _run_ollama_eval_call("qwen3.5:4b", prompt)
+    if not ai_ans or ai_ans.startswith("[qwen3.5:4b] Error:"):
+        ai_ans, _ = _run_ollama_eval_call("gemma4:e4b", prompt)
+    reply = ai_ans if ai_ans and not ai_ans.startswith("[") else (
+        f"From Knowledge Brain: {kb_context[:260]}" if kb_context else f"Support assistant for {biz.get('name', 'Business')}: I received '{message}'."
+    )
     return JSONResponse({"business_id": bid, "reply": reply, "allowed_domain": allowed_origin or "*"})
 
 
@@ -629,6 +653,31 @@ async def knowledge_weekly_check(request: Request, db: AsyncSession = Depends(ge
         {"bid": bid, "em": owner_email, "sm": summary},
     )
     await db.commit()
+    import os as _os, smtplib as _smtplib
+    from email.message import EmailMessage as _EmailMessage
+    smtp_host = _os.getenv("SMTP_HOST", "").strip()
+    smtp_port = int(_os.getenv("SMTP_PORT", "587"))
+    smtp_user = _os.getenv("SMTP_USER", "").strip()
+    smtp_pass = _os.getenv("SMTP_PASS", "").strip()
+    smtp_from = (_os.getenv("SMTP_FROM") or smtp_user or "noreply@ai-customer-expert.local").strip()
+    email_sent = False
+    email_status = "smtp_not_configured"
+    if smtp_host and owner_email:
+        try:
+            msg = _EmailMessage()
+            msg["Subject"] = f"Weekly Knowledge Digest ? {biz.get('name', bid) if biz else bid}"
+            msg["From"] = smtp_from
+            msg["To"] = owner_email
+            msg.set_content(summary)
+            with _smtplib.SMTP(smtp_host, smtp_port, timeout=10) as srv:
+                srv.starttls()
+                if smtp_user and smtp_pass:
+                    srv.login(smtp_user, smtp_pass)
+                srv.send_message(msg)
+            email_sent = True
+            email_status = "sent"
+        except Exception as _exc:
+            email_status = f"error: {_exc}"
     return JSONResponse({
         "business_id": bid,
         "owner_email": owner_email,
@@ -636,6 +685,8 @@ async def knowledge_weekly_check(request: Request, db: AsyncSession = Depends(ge
         "quarantined": quarantined,
         "watch": watched,
         "digest_sent_to": owner_email,
+        "email_sent": email_sent,
+        "email_status": email_status,
         "summary": summary,
     })
 
@@ -715,15 +766,51 @@ class _ImgCaptionParser(_HTMLParser):
 
 @router.post("/api/knowledge/ingest-screenshots")
 async def ingest_screenshots_from_help_page(request: Request):
+    import base64 as _b64, os as _os
     body = await request.json()
     bid = str(body.get("business_id") or "default").strip()
     html_content = str(body.get("html") or "")
     extra_notes = body.get("screenshot_texts") or []
+    image_b64 = str(body.get("image_base64") or body.get("image_data_url") or "").strip()
+    image_name = str(body.get("image_name") or "uploaded_screenshot.png").strip()
 
     parser = _ImgCaptionParser()
     parser.feed(html_content)
 
     extracted = list(parser.items)
+    if image_b64:
+        clean_b64 = image_b64.split(",", 1)[-1].strip()
+        try:
+            _b64.b64decode(clean_b64, validate=True)
+            base_url = _os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434").rstrip("/")
+            ocr_text = ""
+            for vmdl in ("gemma4:e4b", "qwen3.5:4b"):
+                req = urllib.request.Request(
+                    f"{base_url}/api/generate",
+                    data=json.dumps({
+                        "model": vmdl,
+                        "prompt": "Read and transcribe all visible text inside this screenshot image accurately.",
+                        "images": [clean_b64],
+                        "stream": False,
+                        "think": False,
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=45) as resp:
+                        d = json.loads(resp.read().decode("utf-8"))
+                        cand = (d.get("response") or "").strip()
+                        if cand:
+                            ocr_text = cand
+                            break
+                except Exception:
+                    continue
+            if ocr_text:
+                extracted.append({"src": image_name, "text": ocr_text, "ocr_read": True})
+        except Exception:
+            pass
+
     for note in extra_notes:
         if str(note).strip():
             extracted.append({"src": "uploaded_screenshot.png", "text": str(note).strip()})
