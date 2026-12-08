@@ -1,5 +1,6 @@
 import httpx
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 from app.core.config import settings
 from app.core.database import engine
@@ -8,6 +9,7 @@ from app.knowledge.router import router as knowledge_router
 from app.support.router import router as support_router
 
 app = FastAPI(title="AI Customer Expert")
+app.add_middleware(CORSMiddleware, allow_origins=["https://127.0.0.1:8000", "http://127.0.0.1:8000", "http://127.0.0.1:8080", "*"], allow_methods=["*"], allow_headers=["*"])
 app.include_router(workspace_router)
 app.include_router(knowledge_router)
 app.include_router(support_router)

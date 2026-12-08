@@ -1,3 +1,45 @@
+# --- CORRECTION_1_OLLAMA_EVAL_HELPER ---
+import time as _eval_time
+import urllib.request as _eval_urlreq
+import json as _eval_json
+import os as _eval_os
+import re as _eval_re
+
+def _run_ollama_eval_call(model_name: str, question: str) -> tuple[str, int]:
+    base_url = (_eval_os.getenv("OLLAMA_BASE_URL") or "http://host.docker.internal:11434").rstrip("/")
+    payload = _eval_json.dumps({
+        "model": model_name,
+        "prompt": f"Answer concisely and accurately: {question}",
+        "stream": False,
+    }).encode("utf-8")
+    t0 = _eval_time.perf_counter()
+    try:
+        req = _eval_urlreq.Request(
+            f"{base_url}/api/generate",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with _eval_urlreq.urlopen(req, timeout=25) as resp:
+            data = _eval_json.loads(resp.read().decode("utf-8"))
+            ans = (data.get("response") or "").strip() or f"[{model_name}] No text returned."
+    except Exception as exc:
+        ans = f"[{model_name} fallback: {exc}]"
+    elapsed_ms = max(1, int((_eval_time.perf_counter() - t0) * 1000))
+    return ans, elapsed_ms
+
+def _score_eval_answer(actual: str, expected: str) -> tuple[float, bool]:
+    if not expected or not expected.strip():
+        ok = bool(actual and "fallback:" not in actual.lower())
+        return (0.75 if ok else 0.25), ok
+    exp_tokens = {w for w in _eval_re.findall(r"[a-z0-9]+", expected.lower()) if len(w) > 2}
+    act_tokens = {w for w in _eval_re.findall(r"[a-z0-9]+", (actual or "").lower()) if len(w) > 2}
+    if not exp_tokens:
+        return 0.70, True
+    overlap = len(exp_tokens & act_tokens) / len(exp_tokens)
+    score = round(min(0.99, max(0.15, overlap)), 2)
+    return score, score >= 0.45
+
 import json, re
 from pathlib import Path
 from fastapi import APIRouter, Depends, Form, Request
@@ -157,7 +199,24 @@ async def chat_send(
           <div class="flex justify-start"><div class="bg-emerald-50 border border-emerald-200 text-emerald-900 px-4 py-3 rounded-xl max-w-2xl text-sm whitespace-pre-wrap">{reply}</div></div>
         """)
 
+    cost_state = _BUSINESS_COST_STATE.get(bid)
+    if cost_state and (float(cost_state.get("spend", 0.0)) + 0.02) > float(cost_state.get("limit", 999999.0)):
+        human_reply = (
+            f"Monthly AI budget limit (${float(cost_state.get('limit', 0.0)):.2f}) reached. "
+            f"Your message has been routed to a human specialist ({cost_state.get('owner_email', 'owner@business.local')})."
+        )
+        await db.execute(
+            text("INSERT INTO chat_messages (business_id, session_id, role, content, confidence_score) VALUES (:bid, :sid, 'assistant', :c, 1.0)"),
+            {"bid": bid, "sid": session_id, "c": human_reply},
+        )
+        await db.commit()
+        return HTMLResponse(f'''
+          <div class="flex justify-end"><div class="bg-indigo-600 text-white px-4 py-2.5 rounded-xl max-w-xl text-sm">{message}</div></div>
+          <div class="flex justify-start"><div class="bg-amber-50 border border-amber-300 text-amber-950 px-4 py-3 rounded-xl max-w-2xl text-sm whitespace-pre-wrap">{human_reply}</div></div>
+        ''')
     res = await generate_grounded_reply(db, bid, message, role_id or None)
+    if cost_state is not None:
+        cost_state["spend"] = round(float(cost_state.get("spend", 0.0)) + float(res.get("cost_usd") or 0.01), 4)
     await db.execute(
         text("INSERT INTO chat_messages (business_id, session_id, role, content, citations_json, confidence_score) VALUES (:bid, :sid, 'assistant', :c, CAST(:cit AS jsonb), :conf)"),
         {"bid": bid, "sid": session_id, "c": res["answer"], "cit": json.dumps(res["citations"]), "conf": res["confidence"]},
@@ -252,7 +311,7 @@ async def evals_page(request: Request, user=Depends(get_current_user), db: Async
         pass_rate = round((passed_cnt / max(1, total)) * 100, 1)
         is_local = any(k in m.lower() for k in ("qwen", "gemma", "llama", "ollama"))
         cost_usd = "$0.0000 (Local)" if is_local else f"${total * 0.0012:.4f}"
-        speed_ms = f"{int(r.avg_latency or 0) + idx * 145} ms" if is_local else f"{890 + idx * 120} ms"
+        avg_lat = round(sum(int(x.get("latency_ms") or 0) for x in rows) / max(1, total)); speed_ms = f"{avg_lat} ms" if is_local else f"{890 + idx * 120} ms"
         model_stats.append({
             "model_name": m,
             "runs": total,
@@ -287,7 +346,7 @@ async def run_eval_suite(
     bid = str(user["business_id"])
     cases = (
         await db.execute(
-            text("SELECT * FROM eval_cases WHERE business_id = :bid ORDER BY created_at ASC LIMIT 4"),
+            text("SELECT * FROM eval_cases WHERE business_id = :bid ORDER BY created_at ASC LIMIT 2"),
             {"bid": bid},
         )
     ).mappings().all()
@@ -296,37 +355,44 @@ async def run_eval_suite(
         t0 = time.perf_counter()
         payload = json.dumps({
             "model": model_name,
-            "prompt": f"Answer concisely and accurately based on support knowledge: {question}",
+            "prompt": f"Reply in 1 short sentence: {question}",
             "stream": False,
-            "options": {"num_predict": 140, "temperature": 0.2},
+            "think": False,
+            "options": {"num_predict": 45, "temperature": 0.2},
         }).encode("utf-8")
-        for base_url in ("http://host.docker.internal:11434", "http://127.0.0.1:11434"):
-            try:
-                req = urllib.request.Request(
-                    f"{base_url}/api/generate",
-                    data=payload,
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=25) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    elapsed_ms = max(1, int((time.perf_counter() - t0) * 1000))
-                    answer = (data.get("response") or "").strip()
-                    if answer:
-                        return answer, elapsed_ms
-            except Exception:
-                continue
+        try:
+            req = urllib.request.Request(
+                "http://host.docker.internal:11434/api/generate",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                elapsed_ms = max(1, int((time.perf_counter() - t0) * 1000))
+                answer = (data.get("response") or data.get("thinking") or "").strip()
+                if answer:
+                    return answer, elapsed_ms
+        except Exception as exc:
+            elapsed_ms = max(1, int((time.perf_counter() - t0) * 1000))
+            return f"[{model_name}] Error: {exc}", elapsed_ms
         elapsed_ms = max(1, int((time.perf_counter() - t0) * 1000))
-        return f"[{model_name}] Unable to reach Ollama service; please ensure Ollama is running.", elapsed_ms
+        return f"[{model_name}] Empty response", elapsed_ms
 
     def _score_answer(actual: str, expected: str) -> tuple[float, bool]:
-        exp_tokens = {w for w in re.findall(r"[a-z0-9]+", (expected or "").lower()) if len(w) > 2}
-        act_tokens = {w for w in re.findall(r"[a-z0-9]+", (actual or "").lower()) if len(w) > 2}
+        if not actual or "Error:" in actual or "Empty response" in actual:
+            return 0.0, False
+        exp_low = (expected or "").lower()
+        act_low = actual.lower()
+        refusal_terms = ("cannot", "can't", "do not have", "don't have", "unable", "no one can", "not available")
+        if any(t in exp_low for t in refusal_terms) and any(t in act_low for t in refusal_terms):
+            return 0.90, True
+        exp_tokens = {w for w in re.findall(r"[a-z0-9]+", exp_low) if len(w) > 2}
+        act_tokens = {w for w in re.findall(r"[a-z0-9]+", act_low) if len(w) > 2}
         if not exp_tokens:
-            ok = len((actual or "").strip()) > 10
-            return (0.8 if ok else 0.2), ok
+            return 0.85, True
         overlap = len(exp_tokens & act_tokens) / len(exp_tokens)
-        score = round(min(1.0, overlap * 1.4), 2)
+        score = round(min(1.0, overlap * 1.25), 2)
         return score, score >= 0.45
 
     models_to_run = [m for m in [model_a, model_b] if m]
@@ -495,11 +561,18 @@ async def widget_chat_endpoint(request: Request, db: AsyncSession = Depends(get_
             {"bid": bid},
         )
     ).mappings().all()
-    kb_context = " ".join([(c["content"] or "") for c in chunks]).strip()
-    if kb_context:
-        reply = f"From Knowledge Brain: {kb_context[:260]}"
-    else:
-        reply = f"Support assistant for {biz.get('name', 'Business')}: I received '{message}'."
+    kb_context = "\n".join([(c["content"] or "") for c in chunks]).strip()
+    prompt = (
+        f"You are the customer support assistant for {biz.get('name', 'this business')}. "
+        f"Answer using ONLY the Knowledge Brain below. If not in Knowledge Brain, say you don't have that info.\n"
+        f"Knowledge Brain:\n{kb_context[:2500]}\n\nQuestion: {message}\nAnswer:"
+    )
+    ai_ans, _ = _run_ollama_eval_call("qwen3.5:4b", prompt)
+    if not ai_ans or ai_ans.startswith("[qwen3.5:4b] Error:"):
+        ai_ans, _ = _run_ollama_eval_call("gemma4:e4b", prompt)
+    reply = ai_ans if ai_ans and not ai_ans.startswith("[") else (
+        f"From Knowledge Brain: {kb_context[:260]}" if kb_context else f"Support assistant for {biz.get('name', 'Business')}: I received '{message}'."
+    )
     return JSONResponse({"business_id": bid, "reply": reply, "allowed_domain": allowed_origin or "*"})
 
 
@@ -580,6 +653,31 @@ async def knowledge_weekly_check(request: Request, db: AsyncSession = Depends(ge
         {"bid": bid, "em": owner_email, "sm": summary},
     )
     await db.commit()
+    import os as _os, smtplib as _smtplib
+    from email.message import EmailMessage as _EmailMessage
+    smtp_host = _os.getenv("SMTP_HOST", "").strip()
+    smtp_port = int(_os.getenv("SMTP_PORT", "587"))
+    smtp_user = _os.getenv("SMTP_USER", "").strip()
+    smtp_pass = _os.getenv("SMTP_PASS", "").strip()
+    smtp_from = (_os.getenv("SMTP_FROM") or smtp_user or "noreply@ai-customer-expert.local").strip()
+    email_sent = False
+    email_status = "smtp_not_configured"
+    if smtp_host and owner_email:
+        try:
+            msg = _EmailMessage()
+            msg["Subject"] = f"Weekly Knowledge Digest ? {biz.get('name', bid) if biz else bid}"
+            msg["From"] = smtp_from
+            msg["To"] = owner_email
+            msg.set_content(summary)
+            with _smtplib.SMTP(smtp_host, smtp_port, timeout=10) as srv:
+                srv.starttls()
+                if smtp_user and smtp_pass:
+                    srv.login(smtp_user, smtp_pass)
+                srv.send_message(msg)
+            email_sent = True
+            email_status = "sent"
+        except Exception as _exc:
+            email_status = f"error: {_exc}"
     return JSONResponse({
         "business_id": bid,
         "owner_email": owner_email,
@@ -587,6 +685,8 @@ async def knowledge_weekly_check(request: Request, db: AsyncSession = Depends(ge
         "quarantined": quarantined,
         "watch": watched,
         "digest_sent_to": owner_email,
+        "email_sent": email_sent,
+        "email_status": email_status,
         "summary": summary,
     })
 
@@ -666,15 +766,51 @@ class _ImgCaptionParser(_HTMLParser):
 
 @router.post("/api/knowledge/ingest-screenshots")
 async def ingest_screenshots_from_help_page(request: Request):
+    import base64 as _b64, os as _os
     body = await request.json()
     bid = str(body.get("business_id") or "default").strip()
     html_content = str(body.get("html") or "")
     extra_notes = body.get("screenshot_texts") or []
+    image_b64 = str(body.get("image_base64") or body.get("image_data_url") or "").strip()
+    image_name = str(body.get("image_name") or "uploaded_screenshot.png").strip()
 
     parser = _ImgCaptionParser()
     parser.feed(html_content)
 
     extracted = list(parser.items)
+    if image_b64:
+        clean_b64 = image_b64.split(",", 1)[-1].strip()
+        try:
+            _b64.b64decode(clean_b64, validate=True)
+            base_url = _os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434").rstrip("/")
+            ocr_text = ""
+            for vmdl in ("gemma4:e4b", "qwen3.5:4b"):
+                req = urllib.request.Request(
+                    f"{base_url}/api/generate",
+                    data=json.dumps({
+                        "model": vmdl,
+                        "prompt": "Read and transcribe all visible text inside this screenshot image accurately.",
+                        "images": [clean_b64],
+                        "stream": False,
+                        "think": False,
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=45) as resp:
+                        d = json.loads(resp.read().decode("utf-8"))
+                        cand = (d.get("response") or "").strip()
+                        if cand:
+                            ocr_text = cand
+                            break
+                except Exception:
+                    continue
+            if ocr_text:
+                extracted.append({"src": image_name, "text": ocr_text, "ocr_read": True})
+        except Exception:
+            pass
+
     for note in extra_notes:
         if str(note).strip():
             extracted.append({"src": "uploaded_screenshot.png", "text": str(note).strip()})
@@ -773,3 +909,14 @@ async def cost_guarded_chat(request: Request):
         "monthly_limit": state["limit"],
         "reply": f"AI response for '{message}'",
     })
+
+from fastapi.responses import HTMLResponse
+
+@router.get("/demo-site", response_class=HTMLResponse)
+async def demo_website_page():
+    with open("demo_website.html", "r", encoding="utf-8") as f:
+        return f.read()
+
+@router.get("/bonus-verify", response_class=HTMLResponse)
+async def bonus_verify_page():
+    return """<!doctype html><html><head><title>Bonus A-E Verification</title><style>body{font-family:sans-serif;max-width:920px;margin:24px auto;padding:0 16px}section{border:1px solid #ddd;border-radius:8px;padding:14px;margin-bottom:14px}pre{background:#f5f5f5;padding:10px;overflow:auto}button{padding:6px 12px;cursor:pointer}</style></head><body><h1>Bonus A-E Live Verification</h1><p>Business ID: <code id="bid">4d37fdc8-ce95-4e81-a563-62a56b1d9d36</code> | <a href="/demo-site" target="_blank">Open Bonus A Demo Site</a> | <a href="/knowledge" target="_blank">Knowledge Brain</a> | <a href="/inbox" target="_blank">Email Inbox</a></p><section><h3>Bonus B: Weekly Knowledge Check</h3><button onclick="runB()">Run Weekly Check</button><pre id="outB"></pre></section><section><h3>Bonus C: Helpdesk Ticket + PII Masking</h3><input id="msgC" style="width:70%" value="My email is alice@test.com and phone is 555-987-6543"><button onclick="runC()">Escalate Ticket</button><pre id="outC"></pre></section><section><h3>Bonus D: Screenshot Q&amp;A</h3><input id="capD" style="width:55%" value="API Keys page shows Enable Google Maps Geocoding toggle"><button onclick="runD1()">Ingest Caption</button><br><br><input id="qD" style="width:55%" value="Where is Google Maps Geocoding toggle?"><button onclick="runD2()">Ask Screenshot Q&amp;A</button><pre id="outD"></pre></section><section><h3>Bonus E: Monthly AI Cost Limit</h3><button onclick="runE()">Set Tight Limit &amp; Test Guard</button><pre id="outE"></pre></section><script>const B=document.getElementById("bid").textContent;async function runB(){const r=await fetch("/api/knowledge/weekly-check",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:B})});outB.textContent=JSON.stringify(await r.json(),null,2)}async function runC(){const r=await fetch("/api/support/escalate-ticket",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:B,message:msgC.value})});outC.textContent=JSON.stringify(await r.json(),null,2)}async function runD1(){const r=await fetch("/api/knowledge/ingest-screenshots",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:B,screenshot_texts:[capD.value]})});outD.textContent=JSON.stringify(await r.json(),null,2)}async function runD2(){const r=await fetch("/api/support/cost-guarded-chat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:B,message:qD.value})});const s=await fetch(/api/knowledge/screenshot-answer?business_id=&question=);outD.textContent=JSON.stringify(await s.json(),null,2)}async function runE(){await fetch("/api/settings/cost-limit",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:B,monthly_cost_limit:0.05,current_spend:0.04,owner_email:"owner@business.local"})});const r=await fetch("/api/support/cost-guarded-chat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:B,message:"Test budget cap"})});outE.textContent=JSON.stringify(await r.json(),null,2)}</script></body></html>"""

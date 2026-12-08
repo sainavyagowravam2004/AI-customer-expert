@@ -1,5 +1,19 @@
 {% extends "base.html" %}
-{% block title %}Support Email Inbox & HITL Review{% endblock %}
+{% block title %}Support Email Inbox & HITL Review<div id="bonus-c-panel" style="margin-top:24px;padding:18px;border:1px solid #d1d5db;border-radius:10px;background:#ffffff;">
+  <h3 style="margin-top:0;">Escalate Ticket to Helpdesk (Automatic PII Masking)</h3>
+  <input id="msg-bonus-c" type="text" value="Customer john.doe@example.com or 555-123-4567 needs billing help." style="width:72%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;">
+  <button type="button" onclick="escalateTicketC()" style="padding:7px 14px;background:#4f46e5;color:#fff;border:none;border-radius:6px;cursor:pointer;">Escalate &amp; Mask PII</button>
+  <pre id="out-bonus-c" style="margin-top:8px;background:#f8fafc;padding:10px;border-radius:6px;white-space:pre-wrap;"></pre>
+</div>
+<script>
+const BID_C = "4d37fdc8-ce95-4e81-a563-62a56b1d9d36";
+async function escalateTicketC(){
+  const msg = document.getElementById("msg-bonus-c").value;
+  const r = await fetch("/api/support/escalate-ticket",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:BID_C,message:msg})});
+  document.getElementById("out-bonus-c").textContent = JSON.stringify(await r.json(),null,2);
+}
+</script>
+{% endblock %}
 {% block content %}
 <div class="space-y-6">
   <section class="bg-white p-6 rounded-xl border">
@@ -39,4 +53,19 @@
     {% endfor %}
   </section>
 </div>
+<div id="bonus-c-panel" style="margin-top:24px;padding:18px;border:1px solid #d1d5db;border-radius:10px;background:#ffffff;">
+  <h3 style="margin-top:0;">Escalate Ticket to Helpdesk (Automatic PII Masking)</h3>
+  <input id="msg-bonus-c" type="text" value="Customer john.doe@example.com or 555-123-4567 needs billing help." style="width:72%;padding:7px;border:1px solid #cbd5e1;border-radius:6px;">
+  <button type="button" onclick="escalateTicketC()" style="padding:7px 14px;background:#4f46e5;color:#fff;border:none;border-radius:6px;cursor:pointer;">Escalate &amp; Mask PII</button>
+  <pre id="out-bonus-c" style="margin-top:8px;background:#f8fafc;padding:10px;border-radius:6px;white-space:pre-wrap;"></pre>
+</div>
+<script>
+const BID_C = "4d37fdc8-ce95-4e81-a563-62a56b1d9d36";
+async function escalateTicketC(){
+  const msg = document.getElementById("msg-bonus-c").value;
+  const r = await fetch("/api/support/escalate-ticket",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:BID_C,message:msg})});
+  document.getElementById("out-bonus-c").textContent = JSON.stringify(await r.json(),null,2);
+}
+</script>
 {% endblock %}
+
