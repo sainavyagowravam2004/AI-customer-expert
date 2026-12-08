@@ -555,25 +555,15 @@ async def widget_chat_endpoint(request: Request, db: AsyncSession = Depends(get_
         if clean_allowed and clean_allowed not in req_origin and "127.0.0.1" not in req_origin and "localhost" not in req_origin:
             return JSONResponse({"detail": "Origin not allowed for this business widget"}, status_code=403)
 
-    chunks = (
-        await db.execute(
-            text("SELECT content FROM knowledge_chunks WHERE CAST(business_id AS TEXT) = :bid LIMIT 5"),
-            {"bid": bid},
-        )
-    ).mappings().all()
-    kb_context = "\n".join([(c["content"] or "") for c in chunks]).strip()
-    prompt = (
-        f"You are the customer support assistant for {biz.get('name', 'this business')}. "
-        f"Answer using ONLY the Knowledge Brain below. If not in Knowledge Brain, say you don't have that info.\n"
-        f"Knowledge Brain:\n{kb_context[:2500]}\n\nQuestion: {message}\nAnswer:"
-    )
-    ai_ans, _ = _run_ollama_eval_call("qwen3.5:4b", prompt)
-    if not ai_ans or ai_ans.startswith("[qwen3.5:4b] Error:"):
-        ai_ans, _ = _run_ollama_eval_call("gemma4:e4b", prompt)
-    reply = ai_ans if ai_ans and not ai_ans.startswith("[") else (
-        f"From Knowledge Brain: {kb_context[:260]}" if kb_context else f"Support assistant for {biz.get('name', 'Business')}: I received '{message}'."
-    )
-    return JSONResponse({"business_id": bid, "reply": reply, "allowed_domain": allowed_origin or "*"})
+    rag_res = await generate_grounded_reply(db, bid, message, None)
+    reply = rag_res.get("answer") or f"Support assistant for {biz.get('name', 'Business')}: I received '{message}'."
+    return JSONResponse({
+        "business_id": bid,
+        "reply": reply,
+        "model": rag_res.get("model"),
+        "citations": rag_res.get("citations", []),
+        "allowed_domain": allowed_origin or "*",
+    })
 
 
 @router.post("/api/knowledge/weekly-check")
@@ -599,7 +589,7 @@ async def knowledge_weekly_check(request: Request, db: AsyncSession = Depends(ge
     biz = (
         await db.execute(text("SELECT * FROM businesses WHERE CAST(id AS TEXT) = :bid"), {"bid": bid})
     ).mappings().first()
-    owner_email = (biz.get("owner_email") or biz.get("email") or "owner@business.local") if biz else "owner@business.local"
+    owner_email = str(body.get("owner_email") or (biz.get("owner_email") or biz.get("email") if biz else "") or "owner@business.local").strip()
 
     pages = (
         await db.execute(
@@ -919,4 +909,4 @@ async def demo_website_page():
 
 @router.get("/bonus-verify", response_class=HTMLResponse)
 async def bonus_verify_page():
-    return """<!doctype html><html><head><title>Bonus A-E Verification</title><style>body{font-family:sans-serif;max-width:920px;margin:24px auto;padding:0 16px}section{border:1px solid #ddd;border-radius:8px;padding:14px;margin-bottom:14px}pre{background:#f5f5f5;padding:10px;overflow:auto}button{padding:6px 12px;cursor:pointer}</style></head><body><h1>Bonus A-E Live Verification</h1><p>Business ID: <code id="bid">4d37fdc8-ce95-4e81-a563-62a56b1d9d36</code> | <a href="/demo-site" target="_blank">Open Bonus A Demo Site</a> | <a href="/knowledge" target="_blank">Knowledge Brain</a> | <a href="/inbox" target="_blank">Email Inbox</a></p><section><h3>Bonus B: Weekly Knowledge Check</h3><button onclick="runB()">Run Weekly Check</button><pre id="outB"></pre></section><section><h3>Bonus C: Helpdesk Ticket + PII Masking</h3><input id="msgC" style="width:70%" value="My email is alice@test.com and phone is 555-987-6543"><button onclick="runC()">Escalate Ticket</button><pre id="outC"></pre></section><section><h3>Bonus D: Screenshot Q&amp;A</h3><input id="capD" style="width:55%" value="API Keys page shows Enable Google Maps Geocoding toggle"><button onclick="runD1()">Ingest Caption</button><br><br><input id="qD" style="width:55%" value="Where is Google Maps Geocoding toggle?"><button onclick="runD2()">Ask Screenshot Q&amp;A</button><pre id="outD"></pre></section><section><h3>Bonus E: Monthly AI Cost Limit</h3><button onclick="runE()">Set Tight Limit &amp; Test Guard</button><pre id="outE"></pre></section><script>const B=document.getElementById("bid").textContent;async function runB(){const r=await fetch("/api/knowledge/weekly-check",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:B})});outB.textContent=JSON.stringify(await r.json(),null,2)}async function runC(){const r=await fetch("/api/support/escalate-ticket",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:B,message:msgC.value})});outC.textContent=JSON.stringify(await r.json(),null,2)}async function runD1(){const r=await fetch("/api/knowledge/ingest-screenshots",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:B,screenshot_texts:[capD.value]})});outD.textContent=JSON.stringify(await r.json(),null,2)}async function runD2(){const r=await fetch("/api/support/cost-guarded-chat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:B,message:qD.value})});const s=await fetch(/api/knowledge/screenshot-answer?business_id=&question=);outD.textContent=JSON.stringify(await s.json(),null,2)}async function runE(){await fetch("/api/settings/cost-limit",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:B,monthly_cost_limit:0.05,current_spend:0.04,owner_email:"owner@business.local"})});const r=await fetch("/api/support/cost-guarded-chat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:B,message:"Test budget cap"})});outE.textContent=JSON.stringify(await r.json(),null,2)}</script></body></html>"""
+    return """<!doctype html><html><head><title>Bonus A-E Verification</title><style>body{font-family:sans-serif;max-width:920px;margin:24px auto;padding:0 16px}section{border:1px solid #ddd;border-radius:8px;padding:14px;margin-bottom:14px}pre{background:#f5f5f5;padding:10px;overflow:auto;white-space:pre-wrap}button{padding:6px 12px;cursor:pointer}input{padding:5px}</style></head><body><h1>Bonus A-E Live Verification</h1><p>Business ID: <code id="bid">4d37fdc8-ce95-4e81-a563-62a56b1d9d36</code> | <a href="/demo-site" target="_blank">Open Bonus A Demo Site</a> | <a href="/chat" target="_blank">Open Real Chat (Bonus E)</a> | <a href="/evals" target="_blank">Open Eval Lab</a></p><section><h3>Bonus B: Weekly Knowledge Check &amp; Owner Inbox Email</h3><input id="emailB" style="width:55%" placeholder="Enter owner real email address" value="sainavyagowravam@gmail.com"> <button onclick="runB()">Run Weekly Check &amp; Email Owner</button><pre id="outB"></pre></section><section><h3>Bonus C: Helpdesk Ticket + PII Masking</h3><input id="msgC" style="width:70%" value="My email is alice@test.com and phone is 555-987-6543"> <button onclick="runC()">Escalate Ticket</button><pre id="outC"></pre></section><section><h3>Bonus D: Real Screenshot Image OCR &amp; Q&amp;A</h3><input type="file" id="imgFileD" accept="image/*"> <button onclick="runD1()">Read Text From Screenshot Image</button><br><br><input id="qD" style="width:55%" value="How do I enable Google Maps Geocoding?"> <button onclick="runD2()">Ask Screenshot Q&amp;A</button><pre id="outD"></pre></section><section><h3>Bonus E: Monthly AI Cost Limit (Connected to Real /chat)</h3><button onclick="runE()">Set Tight Limit ($0.05 limit, $0.04 spent)</button><pre id="outE"></pre></section><script>const B=document.getElementById("bid").textContent;async function runB(){outB.textContent="Running check & sending email...";const r=await fetch("/api/knowledge/weekly-check",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:B,owner_email:emailB.value})});outB.textContent=JSON.stringify(await r.json(),null,2)}async function runC(){const r=await fetch("/api/support/escalate-ticket",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:B,message:msgC.value})});outC.textContent=JSON.stringify(await r.json(),null,2)}async function runD1(){const f=document.getElementById("imgFileD").files[0];if(!f){alert("Select a screenshot PNG/JPG first");return;}outD.textContent="Reading text inside screenshot image with Ollama Vision...";const reader=new FileReader();reader.onload=async()=>{const r=await fetch("/api/knowledge/ingest-screenshots",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:B,image_base64:reader.result,image_name:f.name})});outD.textContent=JSON.stringify(await r.json(),null,2)};reader.readAsDataURL(f)}async function runD2(){const s=await fetch(`/api/knowledge/screenshot-answer?business_id=${encodeURIComponent(B)}&question=${encodeURIComponent(qD.value)}`);outD.textContent=JSON.stringify(await s.json(),null,2)}async function runE(){const r=await fetch("/api/settings/cost-limit",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:B,monthly_cost_limit:0.05,current_spend:0.04,owner_email:emailB.value})});outE.textContent=JSON.stringify(await r.json(),null,2)+"\nNow open /chat and send any message ? it will automatically route to a human specialist!"}</script></body></html>"""
