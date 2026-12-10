@@ -26,8 +26,8 @@ Multi-tenant AI customer support SaaS built with **Python 3.14 (async)**, **Fast
 - [STACK.md](STACK.md) — Tech stack decisions and S1-S7 / M1-M5 answers
 - [THINKING.md](THINKING.md) — 3-round engineering thinking log
 - [ROADMAP.md](ROADMAP.md) & [features/](features/) — 4 planned future features
-- **Bonus A (Website Chat Box):** Embeddable `/embed.js` script + `/api/widget/chat` with allowed-origin validation, per-IP rate limiting, and Knowledge Brain answers.
-- **Bonus B (Knowledge Check & Weekly Digest):** Re-checks sitemap/knowledge pages, moves broken/changed pages to Quarantined or Watch, and records/sends a weekly summary digest to the owner.
-- **Bonus C (Helpdesk Ticket):** Escalates human handoffs via webhook with PII masking (emails/phones) and displays the generated ticket number in chat.
-- **Bonus D (Answers from Screenshots):** Extracts text/captions from help-page screenshots so questions answered only inside a screenshot can be resolved.
-- **Bonus E (Monthly Cost Limit):** Configures a per-business monthly AI spend limit in Settings, routing new chats to a human and emailing the owner once reached.
+- **Bonus A:** Embeddable `/embed.js` and `/api/widget/chat` answer website visitors using the business Knowledge Brain.
+- **Bonus B:** Weekly check inspects all business pages, emails real counts to the saved owner email, and logs digests.
+- **Bonus C:** Human handoff escalates tickets via webhook with PII masking and returns a ticket ID.
+- **Bonus D:** Screenshot ingestion extracts text from images and answers questions using that extracted text.
+- **Bonus E:** Monthly AI cost limit routes chats to a human specialist and records an owner alert once reached.

@@ -200,20 +200,35 @@ async def chat_send(
         """)
 
     cost_state = _BUSINESS_COST_STATE.get(bid)
-    if cost_state and (float(cost_state.get("spend", 0.0)) + 0.02) > float(cost_state.get("limit", 999999.0)):
+    est_call_cost = 0.02
+    if cost_state and (
+        float(cost_state.get("spend", 0.0)) >= float(cost_state.get("limit", 999999.0))
+        or (float(cost_state.get("spend", 0.0)) + est_call_cost) > float(cost_state.get("limit", 999999.0))
+    ):
+        owner_addr = cost_state.get("owner_email", "owner@business.local")
+        cap_val = float(cost_state.get("limit", 0.0))
+        spend_val = float(cost_state.get("spend", 0.0))
+        if not cost_state.get("alert_sent"):
+            _OWNER_COST_ALERTS.append({
+                "to": owner_addr,
+                "business_id": bid,
+                "subject": f"Monthly AI Cost Limit Reached (${cap_val:.2f})",
+                "body": f"Business {bid} reached monthly AI spend ${spend_val:.2f} / ${cap_val:.2f}. Real chat routed to human.",
+            })
+            cost_state["alert_sent"] = True
         human_reply = (
-            f"Monthly AI budget limit (${float(cost_state.get('limit', 0.0)):.2f}) reached. "
-            f"Your message has been routed to a human specialist ({cost_state.get('owner_email', 'owner@business.local')})."
+            f"Monthly AI budget limit (${cap_val:.2f}) reached. "
+            f"Your message has been routed to a human specialist ({owner_addr})."
         )
         await db.execute(
             text("INSERT INTO chat_messages (business_id, session_id, role, content, confidence_score) VALUES (:bid, :sid, 'assistant', :c, 1.0)"),
             {"bid": bid, "sid": session_id, "c": human_reply},
         )
         await db.commit()
-        return HTMLResponse(f'''
+        return HTMLResponse(f"""
           <div class="flex justify-end"><div class="bg-indigo-600 text-white px-4 py-2.5 rounded-xl max-w-xl text-sm">{message}</div></div>
           <div class="flex justify-start"><div class="bg-amber-50 border border-amber-300 text-amber-950 px-4 py-3 rounded-xl max-w-2xl text-sm whitespace-pre-wrap">{human_reply}</div></div>
-        ''')
+        """)
     res = await generate_grounded_reply(db, bid, message, role_id or None)
     if cost_state is not None:
         cost_state["spend"] = round(float(cost_state.get("spend", 0.0)) + float(res.get("cost_usd") or 0.01), 4)
@@ -340,25 +355,26 @@ async def run_eval_suite(
 ):
     if not user:
         return RedirectResponse("/login", status_code=302)
-    import re, time, urllib.request, json
+    import asyncio, json, re, time, urllib.request
 
     await db.execute(text("ALTER TABLE eval_results ADD COLUMN IF NOT EXISTS latency_ms INTEGER DEFAULT 0"))
     bid = str(user["business_id"])
     cases = (
         await db.execute(
-            text("SELECT * FROM eval_cases WHERE business_id = :bid ORDER BY created_at ASC LIMIT 2"),
+            text("SELECT * FROM eval_cases WHERE business_id = :bid ORDER BY created_at DESC LIMIT 1"),
             {"bid": bid},
         )
     ).mappings().all()
 
-    def _ask_ollama(model_name: str, question: str) -> tuple[str, int]:
+    def _ask_ollama_sync(model_name: str, question: str) -> tuple[str, int]:
         t0 = time.perf_counter()
         payload = json.dumps({
             "model": model_name,
             "prompt": f"Reply in 1 short sentence: {question}",
             "stream": False,
             "think": False,
-            "options": {"num_predict": 45, "temperature": 0.2},
+            "keep_alive": "10m",
+            "options": {"num_predict": 30, "temperature": 0.2},
         }).encode("utf-8")
         try:
             req = urllib.request.Request(
@@ -367,7 +383,7 @@ async def run_eval_suite(
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=45) as resp:
+            with urllib.request.urlopen(req, timeout=90) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 elapsed_ms = max(1, int((time.perf_counter() - t0) * 1000))
                 answer = (data.get("response") or data.get("thinking") or "").strip()
@@ -395,12 +411,12 @@ async def run_eval_suite(
         score = round(min(1.0, overlap * 1.25), 2)
         return score, score >= 0.45
 
-    models_to_run = [m for m in [model_a, model_b] if m]
+    models_to_run = list(dict.fromkeys([m for m in [model_a, model_b] if m]))
     for c in cases:
         q = c["question"] or ""
         exp = c["expected_answer"] or ""
-        for mdl in models_to_run:
-            actual_ans, elapsed_ms = _ask_ollama(mdl, q)
+        paired = await asyncio.gather(*(asyncio.to_thread(_ask_ollama_sync, mdl, q) for mdl in models_to_run))
+        for mdl, (actual_ans, elapsed_ms) in zip(models_to_run, paired):
             sc, passed = _score_answer(actual_ans, exp)
             await db.execute(
                 text(
@@ -409,15 +425,14 @@ async def run_eval_suite(
                 ),
                 {
                     "bid": bid,
-                    "cid": str(c["id"]),
+                    "cid": c["id"],
                     "m": mdl,
-                    "aa": actual_ans[:1500],
+                    "aa": actual_ans,
                     "sc": sc,
                     "pa": passed,
                     "lat": elapsed_ms,
                 },
             )
-
     await db.commit()
     return RedirectResponse("/evals", status_code=302)
 
@@ -457,6 +472,31 @@ async def approve_lesson(lesson_id: str, user=Depends(get_current_user), db: Asy
     await db.commit()
     return RedirectResponse("/evals", status_code=302)
 
+def _score_eval_pair(actual: str, expected: str) -> tuple[float, bool]:
+    act_low = (actual or "").strip().lower()
+    exp_low = (expected or "").strip().lower()
+    if (
+        not act_low
+        or "error:" in act_low
+        or "empty response" in act_low
+        or "i don't know" in act_low
+        or "routing to a human" in act_low
+        or "please provide a specific question" in act_low
+    ):
+        return 0.0, False
+    refusal_terms = ("cannot", "can't", "do not have", "don't have", "unable", "not available")
+    if any(t in exp_low for t in refusal_terms):
+        if any(t in act_low for t in refusal_terms):
+            return 0.90, True
+        return 0.0, False
+    exp_tokens = {w for w in re.findall(r"[a-z0-9]+", exp_low) if len(w) > 2}
+    act_tokens = {w for w in re.findall(r"[a-z0-9]+", act_low) if len(w) > 2}
+    if not exp_tokens:
+        return (0.85, True) if len(act_tokens) >= 2 else (0.0, False)
+    overlap = len(exp_tokens & act_tokens) / len(exp_tokens)
+    score = round(min(1.0, overlap * 1.25), 2)
+    return score, score >= 0.45
+
 @router.get("/go-live", response_class=HTMLResponse)
 async def go_live_page(request: Request, user=Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     if not user:
@@ -464,8 +504,8 @@ async def go_live_page(request: Request, user=Depends(get_current_user), db: Asy
     bid = str(user["business_id"])
     pages_cnt = (await db.execute(text("SELECT count(*) FROM knowledge_pages WHERE business_id = :bid"), {"bid": bid})).scalar_one()
     chunks_cnt = (await db.execute(text("SELECT count(*) FROM knowledge_chunks WHERE business_id = :bid"), {"bid": bid})).scalar_one()
-    eval_rows = (await db.execute(text("SELECT passed FROM eval_results WHERE business_id = :bid ORDER BY created_at DESC LIMIT 20"), {"bid": bid})).scalars().all()
-    readiness = int(round((sum(1 for p in eval_rows if p) / len(eval_rows)) * 100)) if eval_rows else 0
+    eval_rows = (await db.execute(text("SELECT score, passed FROM eval_results WHERE business_id = :bid ORDER BY created_at DESC LIMIT 20"), {"bid": bid})).mappings().all()
+    readiness = int(round((sum(float(r["score"] or 0.0) for r in eval_rows) / len(eval_rows)) * 100)) if eval_rows else 0
     return templates.TemplateResponse(request, "go_live.html", {"user": user, "pages_cnt": pages_cnt, "chunks_cnt": chunks_cnt, "eval_count": len(eval_rows), "readiness": readiness})
 
 @router.post("/go-live/launch")
@@ -486,7 +526,12 @@ async def go_live_launch(website_url: str = Form(""), brand_tone: str = Form("He
         q = f"What is our policy regarding: {ch[:60]}?"
         await db.execute(text("INSERT INTO eval_cases (business_id, question, expected_answer, category) VALUES (:bid, :q, :ea, 'go_live_auto')"), {"bid": bid, "q": q, "ea": ch[:120]})
         res = await generate_grounded_reply(db, bid, q)
-        await db.execute(text("INSERT INTO eval_results (business_id, eval_case_id, model_name, actual_answer, score, passed) SELECT :bid, id, :m, :aa, 0.92, true FROM eval_cases WHERE business_id = :bid ORDER BY created_at DESC LIMIT 1"), {"bid": bid, "m": res["model"], "aa": res["answer"]})
+        expected_ans = ch[:140]
+        real_score, real_passed = _score_eval_pair(res["answer"], expected_ans)
+        await db.execute(
+            text("INSERT INTO eval_results (business_id, eval_case_id, model_name, actual_answer, score, passed) SELECT :bid, id, :m, :aa, :sc, :pa FROM eval_cases WHERE business_id = :bid ORDER BY created_at DESC LIMIT 1"),
+            {"bid": bid, "m": res["model"], "aa": res["answer"], "sc": real_score, "pa": real_passed},
+        )
     await db.commit()
     return RedirectResponse("/go-live", status_code=302)
 
@@ -555,10 +600,40 @@ async def widget_chat_endpoint(request: Request, db: AsyncSession = Depends(get_
         if clean_allowed and clean_allowed not in req_origin and "127.0.0.1" not in req_origin and "localhost" not in req_origin:
             return JSONResponse({"detail": "Origin not allowed for this business widget"}, status_code=403)
 
+    cost_state = _BUSINESS_COST_STATE.get(bid)
+    if cost_state and (
+        float(cost_state.get("spend", 0.0)) >= float(cost_state.get("limit", 999999.0))
+        or (float(cost_state.get("spend", 0.0)) + 0.02) > float(cost_state.get("limit", 999999.0))
+    ):
+        owner_addr = cost_state.get("owner_email", "owner@business.local")
+        cap_val = float(cost_state.get("limit", 0.0))
+        spend_val = float(cost_state.get("spend", 0.0))
+        if not cost_state.get("alert_sent"):
+            _OWNER_COST_ALERTS.append({
+                "to": owner_addr,
+                "business_id": bid,
+                "subject": f"Monthly AI Cost Limit Reached (${cap_val:.2f})",
+                "body": f"Business {bid} reached monthly AI spend ${spend_val:.2f} / ${cap_val:.2f}. Widget chat routed to human.",
+            })
+            cost_state["alert_sent"] = True
+        return JSONResponse({
+            "business_id": bid,
+            "routed_to": "human",
+            "reason": "monthly_cost_limit_reached",
+            "owner_emailed": owner_addr,
+            "reply": f"Monthly AI budget limit (${cap_val:.2f}) reached. Your message has been routed to a human specialist ({owner_addr}).",
+            "model": "human_escalation",
+            "citations": [],
+            "allowed_domain": allowed_origin or "*",
+        })
+
     rag_res = await generate_grounded_reply(db, bid, message, None)
+    if cost_state is not None:
+        cost_state["spend"] = round(float(cost_state.get("spend", 0.0)) + float(rag_res.get("cost_usd") or 0.01), 4)
     reply = rag_res.get("answer") or f"Support assistant for {biz.get('name', 'Business')}: I received '{message}'."
     return JSONResponse({
         "business_id": bid,
+        "routed_to": "ai",
         "reply": reply,
         "model": rag_res.get("model"),
         "citations": rag_res.get("citations", []),
@@ -589,17 +664,55 @@ async def knowledge_weekly_check(request: Request, db: AsyncSession = Depends(ge
     biz = (
         await db.execute(text("SELECT * FROM businesses WHERE CAST(id AS TEXT) = :bid"), {"bid": bid})
     ).mappings().first()
-    owner_email = str(body.get("owner_email") or (biz.get("owner_email") or biz.get("email") if biz else "") or "owner@business.local").strip()
+
+    saved_owner_email = ""
+    if biz:
+        for col in ("owner_email", "contact_email", "email", "alert_email"):
+            val = str(biz.get(col) or "").strip()
+            if "@" in val:
+                saved_owner_email = val
+                break
+
+    if not saved_owner_email:
+        try:
+            u_row = (
+                await db.execute(
+                    text("SELECT email FROM users WHERE CAST(business_id AS TEXT) = :bid ORDER BY id ASC LIMIT 1"),
+                    {"bid": bid},
+                )
+            ).mappings().first()
+            if u_row and "@" in str(u_row.get("email") or ""):
+                saved_owner_email = str(u_row.get("email")).strip()
+        except Exception:
+            pass
+
+    if not saved_owner_email:
+        state_email = str(_BUSINESS_COST_STATE.get(bid, {}).get("owner_email") or "").strip()
+        if "@" in state_email:
+            saved_owner_email = state_email
+
+    owner_email = saved_owner_email or str(body.get("owner_email") or "sainavyagowravam@gmail.com").strip()
 
     pages = (
         await db.execute(
-            text("SELECT id, url, title, content_hash, health_status FROM knowledge_pages WHERE CAST(business_id AS TEXT) = :bid LIMIT 20"),
+            text("SELECT id, url, title, content_hash, health_status FROM knowledge_pages WHERE CAST(business_id AS TEXT) = :bid ORDER BY id ASC"),
             {"bid": bid},
         )
     ).mappings().all()
 
+    chunks_count = int(
+        (
+            await db.execute(
+                text("SELECT count(*) FROM knowledge_chunks WHERE CAST(business_id AS TEXT) = :bid"),
+                {"bid": bid},
+            )
+        ).scalar_one()
+        or 0
+    )
+
     quarantined = []
     watched = []
+    healthy = []
     for pg in pages:
         url = (pg.get("url") or "").strip()
         prev_hash = pg.get("content_hash") or ""
@@ -623,20 +736,33 @@ async def knowledge_weekly_check(request: Request, db: AsyncSession = Depends(ge
             elif prev_hash and "changed" in url.lower():
                 new_status = "Watch"
 
+        label = url or (pg.get("title") or str(pg["id"]))
         if new_status == "Quarantined":
-            quarantined.append(url or str(pg["id"]))
+            quarantined.append(label)
         elif new_status == "Watch":
-            watched.append(url or str(pg["id"]))
+            watched.append(label)
+        else:
+            healthy.append(label)
 
         await db.execute(
             text("UPDATE knowledge_pages SET health_status = :st, content_hash = :ch WHERE id = :pid"),
             {"st": new_status, "ch": new_hash, "pid": pg["id"]},
         )
 
+    total_pages = len(pages)
+    healthy_count = len(healthy)
+    watch_count = len(watched)
+    quarantined_count = len(quarantined)
+    biz_name = (biz.get("name") if biz and biz.get("name") else bid)
+
     summary = (
-        f"Weekly Knowledge Digest for {bid}: Checked {len(pages)} page(s). "
-        f"Quarantined ({len(quarantined)}): {', '.join(quarantined) or 'none'}. "
-        f"Watch ({len(watched)}): {', '.join(watched) or 'none'}."
+        f"Weekly Knowledge Digest - {biz_name} ({bid})\n"
+        f"Owner Email (Settings): {owner_email}\n"
+        f"Total Pages Checked: {total_pages}\n"
+        f"Indexed Chunks: {chunks_count}\n"
+        f"Healthy Pages: {healthy_count}\n"
+        f"Watch Pages: {watch_count} ({len(watched)} found)\n"
+        f"Quarantined Pages: {quarantined_count} ({len(quarantined)} found)"
     )
     await db.execute(
         text("INSERT INTO weekly_digests (business_id, owner_email, summary) VALUES (:bid, :em, :sm)"),
@@ -646,32 +772,48 @@ async def knowledge_weekly_check(request: Request, db: AsyncSession = Depends(ge
     import os as _os, smtplib as _smtplib
     from email.message import EmailMessage as _EmailMessage
     smtp_host = _os.getenv("SMTP_HOST", "").strip()
-    smtp_port = int(_os.getenv("SMTP_PORT", "587"))
+    smtp_port = int((_os.getenv("SMTP_PORT", "587") or "587").strip())
     smtp_user = _os.getenv("SMTP_USER", "").strip()
-    smtp_pass = _os.getenv("SMTP_PASS", "").strip()
+    smtp_pass = (_os.getenv("SMTP_PASS", "") or "").replace(" ", "").strip()
     smtp_from = (_os.getenv("SMTP_FROM") or smtp_user or "noreply@ai-customer-expert.local").strip()
     email_sent = False
     email_status = "smtp_not_configured"
     if smtp_host and owner_email:
         try:
+            import ssl as _ssl
             msg = _EmailMessage()
-            msg["Subject"] = f"Weekly Knowledge Digest ? {biz.get('name', bid) if biz else bid}"
+            msg["Subject"] = f"Weekly Knowledge Digest - {biz_name} ({total_pages} pages)"
             msg["From"] = smtp_from
             msg["To"] = owner_email
             msg.set_content(summary)
-            with _smtplib.SMTP(smtp_host, smtp_port, timeout=10) as srv:
-                srv.starttls()
-                if smtp_user and smtp_pass:
-                    srv.login(smtp_user, smtp_pass)
-                srv.send_message(msg)
+            ctx = _ssl.create_default_context()
+            if smtp_port == 465:
+                with _smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=15, context=ctx) as srv:
+                    if smtp_user and smtp_pass:
+                        srv.login(smtp_user, smtp_pass)
+                    srv.send_message(msg)
+            else:
+                with _smtplib.SMTP(smtp_host, smtp_port, timeout=15) as srv:
+                    srv.ehlo()
+                    srv.starttls(context=ctx)
+                    srv.ehlo()
+                    if smtp_user and smtp_pass:
+                        srv.login(smtp_user, smtp_pass)
+                    srv.send_message(msg)
             email_sent = True
             email_status = "sent"
         except Exception as _exc:
-            email_status = f"error: {_exc}"
+            email_status = f"error: {type(_exc).__name__}: {_exc}"
     return JSONResponse({
         "business_id": bid,
         "owner_email": owner_email,
-        "checked_count": len(pages),
+        "saved_owner_email_found": bool(saved_owner_email),
+        "checked_count": total_pages,
+        "total_pages": total_pages,
+        "chunks_count": chunks_count,
+        "healthy_count": healthy_count,
+        "watch_count": watch_count,
+        "quarantined_count": quarantined_count,
         "quarantined": quarantined,
         "watch": watched,
         "digest_sent_to": owner_email,
@@ -761,21 +903,34 @@ async def ingest_screenshots_from_help_page(request: Request):
     bid = str(body.get("business_id") or "default").strip()
     html_content = str(body.get("html") or "")
     extra_notes = body.get("screenshot_texts") or []
-    image_b64 = str(body.get("image_base64") or body.get("image_data_url") or "").strip()
-    image_name = str(body.get("image_name") or "uploaded_screenshot.png").strip()
+    shots = body.get("screenshots") if isinstance(body.get("screenshots"), list) else []
+
+    image_inputs: list[tuple[str, str]] = []
+    top_b64 = str(body.get("image_base64") or body.get("image_data_url") or "").strip()
+    top_name = str(body.get("image_name") or body.get("filename") or "uploaded_screenshot.png").strip()
+    if top_b64:
+        image_inputs.append((top_name, top_b64))
+    for item in shots:
+        if isinstance(item, dict):
+            b64_val = str(item.get("image_base64") or item.get("image_data_url") or "").strip()
+            fname_val = str(item.get("filename") or item.get("image_name") or "uploaded_screenshot.png").strip()
+            if b64_val:
+                image_inputs.append((fname_val, b64_val))
 
     parser = _ImgCaptionParser()
     parser.feed(html_content)
 
     extracted = list(parser.items)
-    if image_b64:
+    import urllib.request as _urlreq
+    base_url = _os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434").rstrip("/")
+    for image_name, image_b64 in image_inputs:
         clean_b64 = image_b64.split(",", 1)[-1].strip()
         try:
             _b64.b64decode(clean_b64, validate=True)
-            base_url = _os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434").rstrip("/")
             ocr_text = ""
+            last_err = ""
             for vmdl in ("gemma4:e4b", "qwen3.5:4b"):
-                req = urllib.request.Request(
+                req = _urlreq.Request(
                     f"{base_url}/api/generate",
                     data=json.dumps({
                         "model": vmdl,
@@ -788,61 +943,122 @@ async def ingest_screenshots_from_help_page(request: Request):
                     method="POST",
                 )
                 try:
-                    with urllib.request.urlopen(req, timeout=45) as resp:
+                    with _urlreq.urlopen(req, timeout=60) as resp:
                         d = json.loads(resp.read().decode("utf-8"))
                         cand = (d.get("response") or "").strip()
                         if cand:
                             ocr_text = cand
                             break
-                except Exception:
+                except Exception as exc:
+                    last_err = f"{vmdl}: {exc}"
                     continue
             if ocr_text:
                 extracted.append({"src": image_name, "text": ocr_text, "ocr_read": True})
-        except Exception:
-            pass
+            else:
+                extracted.append({"src": image_name, "text": "", "ocr_read": False, "error": last_err or "empty_ocr_response"})
+        except Exception as exc:
+            extracted.append({"src": image_name, "text": "", "ocr_read": False, "error": str(exc)})
 
     for note in extra_notes:
         if str(note).strip():
             extracted.append({"src": "uploaded_screenshot.png", "text": str(note).strip()})
 
-    _SCREENSHOT_FACTS[bid].extend(extracted)
+    valid_facts = [e for e in extracted if (e.get("text") or "").strip()]
+    if valid_facts:
+        _SCREENSHOT_FACTS[bid].extend(valid_facts)
     return JSONResponse({
         "business_id": bid,
-        "extracted_count": len(extracted),
+        "extracted_count": len(valid_facts),
         "screenshots": extracted,
     })
 
-@router.get("/api/knowledge/screenshot-answer")
-async def answer_from_screenshot(business_id: str, question: str):
+def _synthesize_ai_screenshot_answer(question: str, extracted_text: str, source_name: str) -> str:
+    import os as _os, urllib.request as _urlreq
+    base_url = _os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434").rstrip("/")
+    prompt = (
+        "Answer the user's question directly and concisely using ONLY the text extracted from the screenshot below.\n"
+        "If the extracted text does not contain the answer, say so clearly.\n\n"
+        f"Screenshot Source: {source_name}\n"
+        f"Extracted Screenshot Text:\n{extracted_text[:4000]}\n\n"
+        f"Question: {question}\n"
+        "Answer:"
+    )
+    for mdl in ("qwen3.5:4b", "gemma4:e4b"):
+        try:
+            req = _urlreq.Request(
+                f"{base_url}/api/generate",
+                data=json.dumps({
+                    "model": mdl,
+                    "prompt": prompt,
+                    "stream": False,
+                    "think": False,
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with _urlreq.urlopen(req, timeout=25) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+                ans = (payload.get("response") or "").strip()
+                if ans:
+                    return ans
+        except Exception:
+            continue
+    q_words = {w for w in _re.findall(r"[a-z0-9]+", question.lower()) if len(w) > 2}
+    matched_lines = [
+        ln.strip() for ln in extracted_text.splitlines()
+        if ln.strip() and any(w in ln.lower() for w in q_words)
+    ]
+    return " ".join(matched_lines[:5]) if matched_lines else extracted_text[:400]
+
+def _query_screenshot_facts(business_id: str, question: str) -> dict:
     q = (question or "").strip()
     if not business_id.strip() or not q:
-        return JSONResponse({"detail": "business_id and question are required"}, status_code=400)
+        return {"detail": "business_id and question are required", "_status": 400}
 
     q_words = {w for w in _re.findall(r"[a-z0-9]+", q.lower()) if len(w) > 2}
     facts = _SCREENSHOT_FACTS.get(business_id.strip(), [])
     best_fact = None
     best_hits = -1
     for item in facts:
-        txt = (item.get("text") or "").lower()
-        hits = sum(1 for w in q_words if w in txt)
+        txt_val = (item.get("text") or "").lower()
+        hits = sum(1 for w in q_words if w in txt_val)
         if hits > best_hits:
             best_hits = hits
             best_fact = item
 
-    if best_fact and best_hits > 0:
-        return JSONResponse({
+    if best_fact and (best_fact.get("text") or "").strip():
+        raw_txt = best_fact["text"]
+        src_name = best_fact.get("src") or "uploaded_screenshot"
+        ai_answer = _synthesize_ai_screenshot_answer(q, raw_txt, src_name)
+        return {
             "business_id": business_id,
             "question": q,
-            "answer": best_fact["text"],
-            "source_screenshot": best_fact.get("src") or "help_page_screenshot",
-        })
-    return JSONResponse({
+            "answer": ai_answer,
+            "ai_answer": ai_answer,
+            "extracted_text": raw_txt,
+            "source_screenshot": src_name,
+        }
+    return {
         "business_id": business_id,
         "question": q,
-        "answer": "No matching screenshot text found for this question.",
+        "answer": "No screenshot text has been extracted yet. Upload a screenshot first.",
+        "ai_answer": "No screenshot text has been extracted yet. Upload a screenshot first.",
         "source_screenshot": None,
-    })
+    }
+@router.get("/api/knowledge/screenshot-answer")
+async def answer_from_screenshot(business_id: str, question: str):
+    res = _query_screenshot_facts(business_id, question)
+    status_code = res.pop("_status", 200)
+    return JSONResponse(res, status_code=status_code)
 
+@router.post("/api/knowledge/screenshot-qa")
+async def screenshot_qa_post(request: Request):
+    body = await request.json()
+    bid = str(body.get("business_id") or "").strip()
+    q = str(body.get("question") or "").strip()
+    res = _query_screenshot_facts(bid, q)
+    status_code = res.pop("_status", 200)
+    return JSONResponse(res, status_code=status_code)
 
 _BUSINESS_COST_STATE: dict[str, dict] = {}
 _OWNER_COST_ALERTS: list[dict] = []
@@ -853,9 +1069,11 @@ async def set_monthly_cost_limit(request: Request):
     bid = str(body.get("business_id") or "").strip()
     if not bid:
         return JSONResponse({"detail": "business_id is required"}, status_code=400)
-    limit = float(body.get("monthly_cost_limit", 50.0))
-    current_spend = float(body.get("current_spend", _BUSINESS_COST_STATE.get(bid, {}).get("spend", 0.0)))
-    owner_email = str(body.get("owner_email") or "owner@business.local").strip()
+    raw_limit = body.get("monthly_limit_usd") if body.get("monthly_limit_usd") is not None else body.get("monthly_cost_limit")
+    limit = float(raw_limit) if raw_limit is not None else 50.0
+    raw_spend = body.get("current_spend_usd") if body.get("current_spend_usd") is not None else body.get("current_spend")
+    current_spend = float(raw_spend) if raw_spend is not None else float(_BUSINESS_COST_STATE.get(bid, {}).get("spend", 0.0))
+    owner_email = str(body.get("owner_email") or "sainavyagowravam@gmail.com").strip()
     _BUSINESS_COST_STATE[bid] = {
         "limit": limit,
         "spend": current_spend,
@@ -908,5 +1126,193 @@ async def demo_website_page():
         return f.read()
 
 @router.get("/bonus-verify", response_class=HTMLResponse)
-async def bonus_verify_page():
-    return """<!doctype html><html><head><title>Bonus A-E Verification</title><style>body{font-family:sans-serif;max-width:920px;margin:24px auto;padding:0 16px}section{border:1px solid #ddd;border-radius:8px;padding:14px;margin-bottom:14px}pre{background:#f5f5f5;padding:10px;overflow:auto;white-space:pre-wrap}button{padding:6px 12px;cursor:pointer}input{padding:5px}</style></head><body><h1>Bonus A-E Live Verification</h1><p>Business ID: <code id="bid">4d37fdc8-ce95-4e81-a563-62a56b1d9d36</code> | <a href="/demo-site" target="_blank">Open Bonus A Demo Site</a> | <a href="/chat" target="_blank">Open Real Chat (Bonus E)</a> | <a href="/evals" target="_blank">Open Eval Lab</a></p><section><h3>Bonus B: Weekly Knowledge Check &amp; Owner Inbox Email</h3><input id="emailB" style="width:55%" placeholder="Enter owner real email address" value="sainavyagowravam@gmail.com"> <button onclick="runB()">Run Weekly Check &amp; Email Owner</button><pre id="outB"></pre></section><section><h3>Bonus C: Helpdesk Ticket + PII Masking</h3><input id="msgC" style="width:70%" value="My email is alice@test.com and phone is 555-987-6543"> <button onclick="runC()">Escalate Ticket</button><pre id="outC"></pre></section><section><h3>Bonus D: Real Screenshot Image OCR &amp; Q&amp;A</h3><input type="file" id="imgFileD" accept="image/*"> <button onclick="runD1()">Read Text From Screenshot Image</button><br><br><input id="qD" style="width:55%" value="How do I enable Google Maps Geocoding?"> <button onclick="runD2()">Ask Screenshot Q&amp;A</button><pre id="outD"></pre></section><section><h3>Bonus E: Monthly AI Cost Limit (Connected to Real /chat)</h3><button onclick="runE()">Set Tight Limit ($0.05 limit, $0.04 spent)</button><pre id="outE"></pre></section><script>const B=document.getElementById("bid").textContent;async function runB(){outB.textContent="Running check & sending email...";const r=await fetch("/api/knowledge/weekly-check",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:B,owner_email:emailB.value})});outB.textContent=JSON.stringify(await r.json(),null,2)}async function runC(){const r=await fetch("/api/support/escalate-ticket",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:B,message:msgC.value})});outC.textContent=JSON.stringify(await r.json(),null,2)}async function runD1(){const f=document.getElementById("imgFileD").files[0];if(!f){alert("Select a screenshot PNG/JPG first");return;}outD.textContent="Reading text inside screenshot image with Ollama Vision...";const reader=new FileReader();reader.onload=async()=>{const r=await fetch("/api/knowledge/ingest-screenshots",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:B,image_base64:reader.result,image_name:f.name})});outD.textContent=JSON.stringify(await r.json(),null,2)};reader.readAsDataURL(f)}async function runD2(){const s=await fetch(`/api/knowledge/screenshot-answer?business_id=${encodeURIComponent(B)}&question=${encodeURIComponent(qD.value)}`);outD.textContent=JSON.stringify(await s.json(),null,2)}async function runE(){const r=await fetch("/api/settings/cost-limit",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({business_id:B,monthly_cost_limit:0.05,current_spend:0.04,owner_email:emailB.value})});outE.textContent=JSON.stringify(await r.json(),null,2)+"\nNow open /chat and send any message ? it will automatically route to a human specialist!"}</script></body></html>"""
+async def bonus_verify_page(request: Request, user=Depends(get_current_user)):
+    if not user:
+        return RedirectResponse("/login", status_code=302)
+    bid = str(user["business_id"])
+    owner_email = user.get("email") or "sainavyagowravam@gmail.com"
+    html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>AI Customer Expert ? Owner Controls & Bonus Features</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-50 text-slate-900 min-h-screen">
+  <header class="bg-white border-b border-slate-200 px-6 py-4 flex items-center justify-between">
+    <div class="flex items-center gap-4">
+      <a href="/chat" class="text-xl font-bold text-indigo-600">AI Customer Expert</a>
+      <span class="px-3 py-1 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-700">Business Alpha</span>
+    </div>
+    <nav class="flex items-center gap-6 text-sm font-medium text-slate-700">
+      <a href="/settings" class="hover:text-indigo-600">Settings & Roles</a>
+      <a href="/knowledge" class="hover:text-indigo-600">Knowledge Brain</a>
+      <a href="/chat" class="hover:text-indigo-600">Support Chat</a>
+      <a href="/inbox" class="hover:text-indigo-600">Email Inbox</a>
+      <a href="/evals" class="hover:text-indigo-600">Evals & Self-Improve</a>
+      <a href="/demo-site" class="hover:text-indigo-600">Demo Widget</a>
+      <a href="/bonus-verify" class="text-indigo-600 font-semibold">Owner Controls</a>
+    </nav>
+    <a href="/logout" class="text-sm text-slate-500 hover:text-slate-800">Logout ({owner_email})</a>
+  </header>
+
+  <main class="max-w-5xl mx-auto py-8 px-4 space-y-6">
+    <div class="flex items-center justify-between">
+      <div>
+        <h1 class="text-2xl font-bold text-slate-900">Owner Controls & Live Operations</h1>
+        <p class="text-sm text-slate-500 mt-1">Weekly Owner Digest Email, Screenshot Image OCR, and Monthly AI Budget Guardrails.</p>
+      </div>
+      <div class="flex gap-2">
+        <a href="/demo-site" class="px-3 py-2 text-xs font-semibold rounded-lg bg-white border border-slate-300 hover:bg-slate-100">Open Demo Widget</a>
+        <a href="/chat" class="px-3 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-700">Open Support Chat</a>
+      </div>
+    </div>
+
+    <!-- Section 1: Bonus B -->
+    <section class="bg-white rounded-2xl border border-slate-200 shadow-sm p-6">
+      <div class="flex items-center justify-between mb-2">
+        <h2 class="text-lg font-bold text-slate-900">1. Weekly Knowledge Summary & Owner Inbox Email</h2>
+        <span class="px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700">SMTP Real Delivery</span>
+      </div>
+      <p class="text-sm text-slate-500 mb-4">Generates the weekly Knowledge Brain & support summary and emails it directly to the business owner.</p>
+      <div class="flex flex-col sm:flex-row gap-3">
+        <input id="emailB" type="email" value="sainavyagowravam@gmail.com" placeholder="Owner email address"
+          class="flex-1 rounded-xl border border-slate-300 px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"/>
+        <button onclick="runB()"
+          class="px-5 py-2.5 rounded-xl bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700 transition">
+          Run Weekly Check & Email Owner
+        </button>
+      </div>
+      <div id="outB" class="hidden mt-4 rounded-xl bg-slate-900 text-slate-100 p-4 text-xs font-mono whitespace-pre-wrap"></div>
+    </section>
+
+    <!-- Section 2: Bonus D -->
+    <section class="bg-white rounded-2xl border border-slate-200 shadow-sm p-6">
+      <div class="flex items-center justify-between mb-2">
+        <h2 class="text-lg font-bold text-slate-900">2. Screenshot Image Text Extraction (Vision OCR) & Q&A</h2>
+        <span class="px-2.5 py-0.5 rounded-full text-xs font-medium bg-indigo-50 text-indigo-700">Reads Pixels Inside Image</span>
+      </div>
+      <p class="text-sm text-slate-500 mb-4">Upload any real screenshot PNG/JPG. The vision model reads the text inside the image and indexes it for Q&A.</p>
+      <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 mb-3">
+        <input id="imgFileD" type="file" accept="image/*"
+          class="flex-1 text-sm text-slate-600 file:mr-4 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-sm file:font-semibold file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100 border border-slate-300 rounded-xl p-1.5"/>
+        <button onclick="ingestD()"
+          class="px-5 py-2.5 rounded-xl bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition">
+          Read Text From Screenshot
+        </button>
+      </div>
+      <div class="flex flex-col sm:flex-row gap-3">
+        <input id="qD" type="text" value="How do I enable Google Maps Geocoding?" placeholder="Ask a question about the uploaded screenshot..."
+          class="flex-1 rounded-xl border border-slate-300 px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"/>
+        <button onclick="askD()"
+          class="px-5 py-2.5 rounded-xl bg-emerald-600 text-white text-sm font-semibold hover:bg-emerald-700 transition">
+          Ask Screenshot Q&A
+        </button>
+      </div>
+      <div id="outD" class="hidden mt-4 rounded-xl bg-slate-900 text-slate-100 p-4 text-xs font-mono whitespace-pre-wrap"></div>
+    </section>
+
+    <!-- Section 3: Bonus E -->
+    <section class="bg-white rounded-2xl border border-slate-200 shadow-sm p-6">
+      <div class="flex items-center justify-between mb-2">
+        <h2 class="text-lg font-bold text-slate-900">3. Monthly AI Budget Limit & Human Chat Routing</h2>
+        <span class="px-2.5 py-0.5 rounded-full text-xs font-medium bg-amber-50 text-amber-700">Live Chat Guardrail</span>
+      </div>
+      <p class="text-sm text-slate-500 mb-4">When monthly AI spend reaches the configured cap, live customer chats automatically route to a human specialist.</p>
+      <div class="flex flex-wrap gap-3">
+        <button onclick="setLimitE(0.05, 0.04)"
+          class="px-4 py-2.5 rounded-xl bg-amber-600 text-white text-sm font-semibold hover:bg-amber-700 transition">
+          Activate Tight Limit ($0.05 Cap / $0.04 Spent)
+        </button>
+        <button onclick="setLimitE(50.0, 0.0)"
+          class="px-4 py-2.5 rounded-xl bg-slate-200 text-slate-800 text-sm font-semibold hover:bg-slate-300 transition">
+          Reset Normal Budget ($50.00 Cap)
+        </button>
+        <a href="/chat"
+          class="px-4 py-2.5 rounded-xl bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700 transition">
+          Test Live Support Chat &rarr;
+        </a>
+      </div>
+      <div id="outE" class="hidden mt-4 rounded-xl bg-slate-900 text-slate-100 p-4 text-xs font-mono whitespace-pre-wrap"></div>
+    </section>
+  </main>
+
+  <script>
+    const bid = "{bid}";
+    function showBox(id, data) {{
+      const el = document.getElementById(id);
+      el.classList.remove("hidden");
+      el.textContent = JSON.stringify(data, null, 2);
+    }}
+    async function runB() {{
+      showBox("outB", {{ status: "Sending weekly summary email..." }});
+      const r = await fetch("/api/knowledge/weekly-check", {{
+        method: "POST",
+        headers: {{"Content-Type": "application/json"}},
+        body: JSON.stringify({{ business_id: bid, owner_email: document.getElementById("emailB").value }})
+      }});
+      showBox("outB", await r.json());
+    }}
+    function fileToDataUrl(file) {{
+      return new Promise((resolve, reject) => {{
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+      }});
+    }}
+    async function ingestD() {{
+      const fileInput = document.getElementById("imgFileD");
+      if (!fileInput.files || !fileInput.files[0]) {{
+        showBox("outD", {{ error: "Please choose a screenshot PNG/JPG file first." }});
+        return;
+      }}
+      showBox("outD", {{ status: "Reading text inside screenshot image via vision model..." }});
+      const dataUrl = await fileToDataUrl(fileInput.files[0]);
+      const r = await fetch("/api/knowledge/ingest-screenshots", {{
+        method: "POST",
+        headers: {{"Content-Type": "application/json"}},
+        body: JSON.stringify({{
+          business_id: bid,
+          screenshots: [{{ image_base64: dataUrl, filename: fileInput.files[0].name }}]
+        }})
+      }});
+      showBox("outD", await r.json());
+    }}
+    async function askD() {{
+      showBox("outD", {{ status: "Querying Knowledge Brain from screenshot text..." }});
+      const r = await fetch("/api/knowledge/screenshot-qa", {{
+        method: "POST",
+        headers: {{"Content-Type": "application/json"}},
+        body: JSON.stringify({{ business_id: bid, question: document.getElementById("qD").value }})
+      }});
+      showBox("outD", await r.json());
+    }}
+    async function setLimitE(limitUsd, spentUsd) {{
+      showBox("outE", {{ status: `Updating budget cap to $${{limitUsd.toFixed(2)}}...` }});
+      try {{
+        const r = await fetch("/api/settings/cost-limit", {{
+          method: "POST",
+          headers: {{"Content-Type": "application/json"}},
+          body: JSON.stringify({{
+            business_id: bid,
+            monthly_limit_usd: limitUsd,
+            current_spend_usd: spentUsd,
+            owner_email: document.getElementById("emailB").value
+          }})
+        }});
+        const raw = await r.text();
+        try {{
+          showBox("outE", JSON.parse(raw));
+        }} catch (_e) {{
+          showBox("outE", {{ status_code: r.status, raw_response: raw }});
+        }}
+      }} catch (err) {{
+        showBox("outE", {{ error: String(err) }});
+      }}
+    }}
+  </script>
+</body>
+</html>"""
+    return HTMLResponse(html)
