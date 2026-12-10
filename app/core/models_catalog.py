@@ -86,25 +86,40 @@ async def call_model_router(
             pass
 
     if not reply:
-        ollama_model = selected if provider == "ollama" else "qwen3.5:4b"
-        try:
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                r = await client.post(
-                    f"{settings.ollama_base_url.rstrip('/')}/api/chat",
-                    json={"model": ollama_model, "stream": False, "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}]},
-                )
-                if r.status_code == 200:
-                    reply = r.json().get("message", {}).get("content", "")
-                elif ollama_model != "gemma4:e4b":
-                    r2 = await client.post(
+        candidates = []
+        primary_ollama = selected if provider == "ollama" else "qwen3.5:4b"
+        for m in (primary_ollama, "qwen3.5:4b", "gemma4:e4b"):
+            if m and m not in candidates:
+                candidates.append(m)
+        trimmed_prompt = user_prompt[:1400]
+        last_err = ""
+        async with httpx.AsyncClient(timeout=90.0) as client:
+            for m in candidates:
+                try:
+                    r = await client.post(
                         f"{settings.ollama_base_url.rstrip('/')}/api/chat",
-                        json={"model": "gemma4:e4b", "stream": False, "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}]},
+                        json={
+                            "model": m,
+                            "stream": False,
+                            "think": False,
+                            "options": {"num_predict": 180, "temperature": 0.2},
+                            "messages": [
+                                {"role": "system", "content": system_prompt},
+                                {"role": "user", "content": trimmed_prompt},
+                            ],
+                        },
                     )
-                    if r2.status_code == 200:
-                        reply = r2.json().get("message", {}).get("content", "")
-                        selected = "gemma4:e4b"
-        except Exception as exc:
-            reply = f"[Offline/Fallback] Based on company knowledge: {user_prompt[:240]} ({exc})"
+                    if r.status_code == 200:
+                        data = r.json()
+                        content = (data.get("message", {}).get("content") or "").strip()
+                        if content:
+                            reply = content
+                            selected = m
+                            break
+                except Exception as exc:
+                    last_err = str(exc)
+        if not reply:
+            reply = f"I could not reach the AI model right now ({last_err or 'empty response'}). Please try again."
 
     tokens_out = estimate_tokens(reply)
     cost = compute_cost_usd(selected, tokens_in, tokens_out)
